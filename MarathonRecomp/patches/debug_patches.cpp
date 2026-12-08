@@ -1,4 +1,5 @@
 #include <api/Marathon.h>
+#include <gpu/video_vr.h>
 #include <hid/hid.h>
 #include <os/locale.h>
 #include <patches/aspect_ratio_patches.h>
@@ -217,6 +218,13 @@ PPC_FUNC(sub_82195500)
     }
 
     __imp__sub_82195500(ctx, base);
+
+    // VR: where the player is, for the diagnostics (the game's units).
+    if (Config::VRDiagnostics && pPlayer->m_IsPlayer)
+    {
+        if (const auto pRootFrame = pPlayer->m_spRootFrame.get())
+            VRNotePlayerPosition(pRootFrame->m_PositionF0.X, pRootFrame->m_PositionF0.Y, pRootFrame->m_PositionF0.Z);
+    }
 }
 
 // Add missing SetupModuleDebug to table.

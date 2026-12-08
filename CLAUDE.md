@@ -211,6 +211,13 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   | `VRScreenDistance` | Distance of the floating screen, in metres |
   | `VRScreenWidth` | Width of the floating screen, in metres; it is 16:9 |
 
+- Hidden keys, which `config.toml` only keeps if they are added by hand:
+
+  | Key | Meaning |
+  |---|---|
+  | `VRDiagnostics` | Logs the camera markers and passes every 5 s, and writes `vr_shader_constants.txt` (every shader's constant table) to the user folder |
+  | `VRDebugEyeOffset` | Desktop stereo test, flat only: the world's main cameras swing sideways by this many game units, with a 4 s period, through the per-eye patch |
+
 - Without a runtime or headset, the game falls back to flat and logs why.
 
 ### Build
@@ -252,6 +259,20 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 | `ProcRenderCommand(ExecuteCommandList)` | `ExecuteVROutput` → `OutputVRImage` (gamma, stretch, copy into the headset image) → `MirrorVROutput` (window). |
 | `ComputeViewportDimensions` | Makes the game's screen 16:9, with the pixel count of one eye image. |
 
+### Camera markers and diagnostics: `gpu/video_vr.cpp`
+- **Markers** are hooks on the guest thread that renders, enqueued next to the draws:
+  - `sub_82668928`, the world's draw job for one camera type (RenderWorld), is wrapped in `RenderCommands::VRBeginPass{cameraIndex, modeFlags, passFlags}` and `VREndPass`.
+  - `sub_82590740`, `CameraImp`'s apply, copies the camera (view, projection, lens, clip plane) into a 1024-entry ring and enqueues `VRSetCamera{slot}`.
+- **Shaders:** `CreateShader` in `guest_shader.cpp` parses each shader's constant table once into `GuestShader::vr` (`VRShaderInfo`, in `video.h`): the camera registers, and whether it belongs to the 2D set.
+- **Surfaces:** `resources.cpp` copies `g_surfaceCreationName` into `GuestBaseTexture::vrName`; the back buffer is named `backbuffer`.
+- **Draws:** each draw calls `PrepareVRDraw` → `VROnDraw` while VR is active or a diagnostic key is set. A draw it patches uploads a patched copy of the vertex constants (`VRPatchVertexConstants`), and the next draw re-uploads its own.
+- **Which camera a draw uses:** the one the render state holds, which is the last one applied, together with the camera type of the world pass it was applied in. Particles (`pe.fxo`, `AcrobataPrimitive.fxo`) are drawn into `framebuffer0` between world passes without applying a camera, through the last Main or MainXp.
+- **The patch:** C = P⁻¹·E·P, with P the held camera's projection in row-vector form. Registers are rewritten as R'_k = Σ_i C[i][k]·R_i for `g_MatWVP`, `g_MatP` and `g_MatVP`. It applies to perspective, non-2D draws through a `main*` camera type. Phase 3 uses it only for `VRDebugEyeOffset`.
+- **Logs (`VRDiagnostics`):**
+  - every 5 s: draws, perspective draws and those outside the world passes (by shader, camera and target), the marker's P and V compared with c84 and c76, the cameras applied, and the player in the main camera's view;
+  - each new frame structure, at most one every 5 s: the passes in order, with camera type, target, draw counts and checks.
+- `patches/debug_patches.cpp` (`Player::Object::Update`) feeds the player's position to the logs.
+
 ### Test setup
 - **Headsets:**
   - Quest 3 through Virtual Desktop, which has its own OpenXR runtime. Phase 1 was confirmed on this one.
@@ -268,8 +289,13 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 
 **Phase 2** is committed and confirmed in the headset: the motion controllers as player 1's pad, with rumble and recentring.
 
+**Phase 3** is committed and confirmed in the user's desktop stereo test: camera markers, shader and surface tags, diagnostics, and the fake eye offset.
+- With `VRDebugEyeOffset`, the level, Sonic, enemies, water, sky and particles all sway together.
+- The marker's P and V equal c84 and c76 exactly.
+- The particles are the only perspective draws outside world passes. They are patched through the held camera.
+- A few hundred perspective draws in some 5 s periods were not patched (camera type not `main*`, or 2D): still to identify.
+
 Next phases:
-- **Phase 3:** camera discovery and markers.
 - **Phase 4:** stereo by frame replay.
 - **Phase 5:** HUD panel and UI.
 - **Phase 6:** comfort settings and the options tab.
@@ -286,7 +312,7 @@ Each phase ends with these steps:
 Submodule commits go to their forks first.
 
 ### Engine notes for VR
-These come from an offline read of the shader archives.
+The register table comes from an offline read of the shader archives; the rest from the recompiled code.
 
 **Vertex shader camera registers**, the same in every shader:
 
@@ -306,3 +332,44 @@ These come from an offline read of the shader archives.
 - Pixel shaders have no camera matrices.
 - **Camera passes** are named after their camera: `main*` (world), `light*` (shadows), `reflection*`, `rader*` (radar map) and `user*`.
 - **HUD and 2D shaders** are identified by filename: `csd*`, `font`, `gindows`.
+
+**Cameras** (`Sonicteam::SoX::Scenery::CameraImp`, vtable 0x82046774):
+- The fields are the name at +0x04 (always "Unknown" so far), FOV +0x20, aspect width and height +0x24/+0x28, near +0x2C, far +0x30, view +0x50, projection +0x90, projection kind +0x128 (0 perspective, 1 orthographic), clip-plane flag +0x1E0 bit 0 and the plane +0x1F0.
+- Its view and projection are stored for column vectors (clip = P·v): the projection's last row is (0, 0, −1, 0). They are uploaded as they are stored, so row k of the matrix is register k: c84–c87 for P, c76–c79 for V. `video_vr.cpp` transposes them into row-vector form (`VRProjectionToRowVectors`, `VRViewToRowVectors`).
+- Camera objects are named after their camera type (Main, MainXp, MainSky, Light0…), except on the title screen ("Unknown").
+- The title screen's camera has a vertical FOV of 0.7854 (45°), near 1 and far 10000. The gameplay Main camera has the same FOV, near 10 and far 200000. The fields at +0x24/+0x28 read 1.0 and 0.5625, which are not the aspect ratio: P[0][0] = 1.358 gives 16:9.
+- `sub_82590A28` rebuilds the projection at +0x90 from the lens, then adds the offsets at +0x12C/+0x130 to P[2][0] and P[2][1]. The setters (far +0x3C, FOV +0x40, near +0x48) call it.
+- Slot +0x34, `sub_82590628`, draws the world through the camera. It calls slot +0x38, `sub_82590740`, which applies the view (`sub_8259AE78`), the projection (`sub_8259AE28`) and the clip plane to the render state.
+
+**Camera types**, the render scripts' names by the index the world job holds at +0x38 (the table in `sub_8263FE60`):
+
+| Index | Name | Index | Name |
+|---|---|---|---|
+| 0 | main | 10 | light3 |
+| 1 | mainxp | 11 | reflection0 |
+| 2 | mainsky | 12 | reflectionsky |
+| 3 | mainpsi | 13 | mainuser0 |
+| 4 | mainoc | 14 | mainuser1 |
+| 5 | mainglare | 15 | user0 |
+| 6 | mainafterpp | 16 | user1 |
+| 7 | light, light0 | 17 | not in the table |
+| 8 | light1 | 18 | radermap |
+| 9 | light2 | | |
+
+**Units:** 1 unit = 1 cm. Object positions in Wave Ocean A's placement span about 120,000 units. In gameplay the Main camera stays 650–800 units behind the player, about 110 above it. The view is right-handed, looking down −z.
+
+**A gameplay frame** (Wave Ocean), in order:
+1. `light0`–`light3` into `csm`, orthographic;
+2. `main` (several passes), `mainsky` and the water (`Aqua00`), into an unnamed 3840×2160 target;
+3. a copy into `framebuffer_hdr`;
+4. particles into `framebuffer0`;
+5. `mainxp` (`lensflare`);
+6. the bloom chain (`framebuffer_1_4_0`…`framebuffer_1_32_1`);
+7. `mainglare` (`lensflare`);
+8. the HUD into `backbuffer` under MainAfterPP.
+
+Stages with a radar have a `radermap` pass into `radermap`.
+
+**World draw job:**
+- 0x44 bytes, constructor `sub_826688B0`, vtable 0x8205071C, process `sub_82668928`.
+- The process gets the screen's camera list through its context and takes the camera at the job's index. It calls the camera's draw with the mode (1, 2 or 3, from the flags at +0x3C/+0x3D) and the pass flags at +0x40.

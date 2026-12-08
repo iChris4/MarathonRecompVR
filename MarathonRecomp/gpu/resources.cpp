@@ -2,6 +2,7 @@
 #include "render_command.h"
 #include "surface_variant.h"
 #include "video_internal.h"
+#include "video_vr.h"
 #include "guest_convert.h"
 
 #include <kernel/function.h>
@@ -98,6 +99,8 @@ GuestTexture* CreateTexture(uint32_t width, uint32_t height, uint32_t depth, uin
 
     if (desc.flags != RenderTextureFlag::NONE)
     {
+        VRTagResource(texture, g_surfaceCreationName);
+
         DiscardTexture(texture, desc.flags == RenderTextureFlag::RENDER_TARGET ?
             RenderTextureLayout::COLOR_WRITE : RenderTextureLayout::DEPTH_WRITE);
     }
@@ -120,6 +123,8 @@ GuestSurface* CreateSurface(uint32_t width, uint32_t height, uint32_t format, ui
     surface->guestFormat = format;
     surface->multiSampleType = multiSample;
     surface->sampleCount = sampleCount;
+
+    VRTagResource(surface, g_surfaceCreationName);
 
     bool created = false;
 

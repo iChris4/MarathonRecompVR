@@ -229,6 +229,9 @@ struct GuestBaseTexture : GuestResource
     RenderFormat format = RenderFormat::UNKNOWN;
     uint32_t descriptorIndex = 0;
     RenderTextureLayout layout = RenderTextureLayout::UNKNOWN;
+
+    // VR: the render script buffer it was created for, if any (video_vr.cpp).
+    char vrName[32]{};
 };
 
 // Texture/VolumeTexture
@@ -379,6 +382,36 @@ struct GuestVertexDeclaration : GuestResource
     uint32_t indexVertexStream = 0;
 };
 
+// What VR needs to know of a shader, from its constant table. The game's
+// shader library puts the camera matrices at fixed vertex shader registers
+// (g_MatWVP c72, g_MatV c76, g_MatP c84, g_MatVP c88, ...), each matrix stored
+// by column: register k gives clip component k.
+struct VRShaderInfo
+{
+    bool parsed = false;
+
+    // The 2D/HUD shader set (csd, csdBG, font, gindows), by file name.
+    bool twoD = false;
+
+    int16_t matW = -1;
+    int16_t matWV = -1;
+    int16_t matWVP = -1;
+    int16_t matV = -1;
+    int16_t matVI = -1;
+    int16_t matP = -1;
+    int16_t matVP = -1;
+    int16_t matShadow = -1; // g_mtxCSMViewProj
+    int16_t prevView = -1; // g_mPrevView
+    int16_t clipInfo = -1; // g_ClipInfo
+    int16_t rtDimensions = -1; // g_RTDimensions
+
+    // The shader projects through the camera (and could be given an eye's).
+    bool UsesCamera() const
+    {
+        return matWVP >= 0 || matP >= 0 || matVP >= 0;
+    }
+};
+
 // VertexShader/PixelShader
 struct GuestShader : GuestResource
 {
@@ -393,6 +426,7 @@ struct GuestShader : GuestResource
 #ifdef ASYNC_PSO_DEBUG
     std::string name = "";
 #endif
+    VRShaderInfo vr;
 };
 
 struct GuestViewport

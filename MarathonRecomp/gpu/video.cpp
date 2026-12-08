@@ -11,6 +11,7 @@
 #include "resources.h"
 #include "surface_variant.h"
 #include "video_internal.h"
+#include "video_vr.h"
 
 #include <Marathon.h>
 #include <app.h>
@@ -1786,6 +1787,7 @@ static uint32_t CreateDevice(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
     // Move backbuffer to guest memory.
     assert(!g_memory.IsInMemoryRange(g_backBuffer) && g_backBufferHolder != nullptr);
     g_backBuffer = g_userHeap.AllocPhysical<GuestSurface>(std::move(*g_backBufferHolder));
+    VRTagResource(g_backBuffer, "backbuffer");
 
     // Check for stale reference. BeginCommandList() gets called before CreateDevice() which is where the assignment happens.
     if (g_renderTarget == g_backBufferHolder.get()) g_renderTarget = g_backBuffer;
@@ -3249,6 +3251,8 @@ static void ExecuteVROutput()
 
 static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
 {
+    VREndRenderFrame();
+
     if (VR::IsActive() && g_vrOutputTexture != nullptr && g_backBuffer->texture == g_intermediaryBackBufferTexture.get())
     {
         ExecuteVROutput();
@@ -3343,6 +3347,7 @@ static void ProcRenderCommand(const RenderCommands::BeginCommandList& cmd)
     g_renderFrame = g_frame;
     DestructTempResources();
     BeginCommandList();
+    VRBeginRenderFrame();
 }
 
 static GuestSurface* GetBackBuffer()
@@ -4171,6 +4176,32 @@ static void ProcRenderCommand(const RenderCommands::AddPipeline& args)
     }
 }
 
+// VR: the draw being made has its vertex constants patched, and the constants
+// bound were patched (so the next draw must upload its own).
+static bool g_vrPatchDraw;
+static bool g_vrPatchedConstantsBound;
+
+// VR: looks at each draw before its state is flushed (video_vr.cpp).
+static void PrepareVRDraw()
+{
+    g_vrPatchDraw = false;
+
+    if (VRIsAnalysingDraws())
+    {
+        VRDrawState state;
+        state.vertexShader = g_pipelineState.vertexShader;
+        state.pixelShader = g_pipelineState.pixelShader;
+        state.renderTarget = g_renderTarget;
+        state.depthStencil = g_depthStencil;
+        state.vertexShaderConstants = g_vertexShaderConstants;
+
+        g_vrPatchDraw = VROnDraw(state);
+    }
+
+    if (g_vrPatchDraw || g_vrPatchedConstantsBound)
+        g_dirtyStates.vertexShaderConstants = true;
+}
+
 static constexpr int32_t COMMON_DEPTH_BIAS_VALUE = static_cast<int32_t>((1 << 24) * 0.002f);
 static constexpr float COMMON_SLOPE_SCALED_DEPTH_BIAS_VALUE = 1.0f;
 
@@ -4264,7 +4295,21 @@ static void FlushRenderStateForRenderThread()
 
     if (g_dirtyStates.vertexShaderConstants)
     {
-        auto vertexShaderConstants = g_uploadAllocators[g_frame].allocate<true>(g_vertexShaderConstants, sizeof(g_vertexShaderConstants), 0x100);
+        const uint32_t* constants = g_vertexShaderConstants;
+
+        // VR: this draw's camera patch, on a copy (video_vr.cpp).
+        uint32_t patchedConstants[std::size(g_vertexShaderConstants)];
+
+        if (g_vrPatchDraw)
+        {
+            memcpy(patchedConstants, g_vertexShaderConstants, sizeof(patchedConstants));
+            VRPatchVertexConstants(patchedConstants);
+            constants = patchedConstants;
+        }
+
+        g_vrPatchedConstantsBound = g_vrPatchDraw;
+
+        auto vertexShaderConstants = g_uploadAllocators[g_frame].allocate<true>(constants, sizeof(g_vertexShaderConstants), 0x100);
         SetRootDescriptor(vertexShaderConstants, 0);
     }
 
@@ -4304,6 +4349,7 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
 {
     SetPrimitiveType(args.primitiveType);
 
+    PrepareVRDraw();
     FlushRenderStateForRenderThread();
 
     auto& commandList = g_commandLists[g_frame];
@@ -4313,6 +4359,7 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
 static void ProcRenderCommand(const RenderCommands::DrawIndexedPrimitive& args)
 {
     SetPrimitiveType(args.primitiveType);
+    PrepareVRDraw();
     FlushRenderStateForRenderThread();
 
     g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, 1, args.startIndex, args.baseVertexIndex, 0);
@@ -4338,6 +4385,7 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
     else if (!g_capabilities.triangleFan && args.primitiveType == D3DPT_TRIANGLEFAN)
         indexCount = g_triangleFanIndexData.prepare(args.primitiveCount);
 
+    PrepareVRDraw();
     FlushRenderStateForRenderThread();
 
     if (indexCount != 0)
@@ -4442,6 +4490,21 @@ static void ProcRenderCommand(const RenderCommands::SetClipPlane& args)
     SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.clipPlane[1], args.plane[1]);
     SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.clipPlane[2], args.plane[2]);
     SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.clipPlane[3], args.plane[3]);
+}
+
+static void ProcRenderCommand(const RenderCommands::VRSetCamera& args)
+{
+    VRProcSetCamera(args.slot);
+}
+
+static void ProcRenderCommand(const RenderCommands::VRBeginPass& args)
+{
+    VRProcBeginPass(args.cameraIndex, args.modeFlags, args.passFlags);
+}
+
+static void ProcRenderCommand(const RenderCommands::VREndPass& args)
+{
+    VRProcEndPass();
 }
 
 static HostThread g_renderThread("Render Thread", []

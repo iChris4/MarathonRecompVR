@@ -108,6 +108,12 @@ CONFIG_DEFINE("VR", float, VRRenderScale, 1.0f, true);
 CONFIG_DEFINE("VR", float, VRScreenDistance, 2.5f, false);
 CONFIG_DEFINE("VR", float, VRScreenWidth, 3.0f, false);
 
+// VR diagnostics, only written to config.toml by hand: the camera and pass
+// logs and vr_shader_constants.txt; the desktop stereo test, swinging the
+// world's cameras sideways by this many game units (flat only).
+CONFIG_DEFINE_HIDDEN("VR", bool, VRDiagnostics, false, false);
+CONFIG_DEFINE_HIDDEN("VR", float, VRDebugEyeOffset, 0.0f, false);
+
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysUnlockedDebugSettings, false, false);
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysExitVehicles, false, false);
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysHaveHighSpeed, false, false);

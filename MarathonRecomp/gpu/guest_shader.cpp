@@ -1,5 +1,6 @@
 #include "guest_shader.h"
 #include "video_internal.h"
+#include "video_vr.h"
 
 #include <kernel/function.h>
 #include <kernel/heap.h>
@@ -322,7 +323,13 @@ GuestShader* GetOrCreateShader(XXH64_hash_t hash, ResourceType resourceType) {
 static GuestShader* CreateShader(const be<uint32_t>* function, ResourceType resourceType)
 {
     XXH64_hash_t hash = XXH3_64bits(function, function[1] + function[2]);
-    return GetOrCreateShader(hash, resourceType);
+    auto shader = GetOrCreateShader(hash, resourceType);
+
+    // Shaders created ahead (pipeline precompilation) have no constant table yet.
+    if (!shader->vr.parsed)
+        VRParseShaderConstants(shader, function, hash);
+
+    return shader;
 }
 
 static GuestShader* CreateVertexShader(const be<uint32_t>* function)

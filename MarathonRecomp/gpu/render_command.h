@@ -182,6 +182,23 @@ namespace RenderCommands
     {
         float plane[4];
     };
+
+    // VR: the camera markers (video_vr.cpp). A camera applied, as copied into
+    // the camera ring when the game applied it.
+    struct VRSetCamera
+    {
+        uint32_t slot;
+    };
+
+    // VR: the world's draw job for a camera type begins and ends.
+    struct VRBeginPass
+    {
+        uint32_t cameraIndex;
+        uint32_t modeFlags;
+        uint32_t passFlags;
+    };
+
+    struct VREndPass {};
 }
 
 using RenderCommand = std::variant<
@@ -214,6 +231,9 @@ using RenderCommand = std::variant<
     RenderCommands::SetPixelShader,
     RenderCommands::SetConditionalSurvey,
     RenderCommands::SetConditionalRendering,
-    RenderCommands::SetClipPlane>;
+    RenderCommands::SetClipPlane,
+    RenderCommands::VRSetCamera,
+    RenderCommands::VRBeginPass,
+    RenderCommands::VREndPass>;
 
 extern moodycamel::BlockingConcurrentQueue<RenderCommand> g_renderQueue;
