@@ -2,6 +2,11 @@ project("MarathonRecomp")
 
 if (WIN32)
     option(MARATHON_RECOMP_D3D12 "Add D3D12 support for rendering" ON)
+    option(MARATHON_RECOMP_OPENXR "Add OpenXR (VR) support, with D3D12" ON)
+endif()
+
+if (MARATHON_RECOMP_OPENXR AND NOT MARATHON_RECOMP_D3D12)
+    message(FATAL_ERROR "MARATHON_RECOMP_OPENXR currently requires MARATHON_RECOMP_D3D12.")
 endif()
 
 if (APPLE)
@@ -215,6 +220,20 @@ set(MARATHON_RECOMP_MOD_CXX_SOURCES
     "mod/mod_loader.cpp"
 )
 
+if (MARATHON_RECOMP_OPENXR)
+    set(MARATHON_RECOMP_XR_CXX_SOURCES
+        "xr/xr.cpp"
+        "xr/xr_d3d12.cpp"
+        "xr/xr_input.cpp"
+        "xr/core/openxr_runtime.cpp"
+    )
+
+    # Vendored from PrimedGun unchanged; it has its own includes and feature guard.
+    set_source_files_properties("xr/core/openxr_runtime.cpp" PROPERTIES
+        SKIP_PRECOMPILE_HEADERS ON
+        COMPILE_DEFINITIONS MP_ENABLE_OPENXR)
+endif()
+
 set(MARATHON_RECOMP_UTILS_CXX_SOURCES
     "utils/bit_stream.cpp"
     "utils/host_thread.cpp"
@@ -301,6 +320,7 @@ set(MARATHON_RECOMP_CXX_SOURCES
     ${MARATHON_RECOMP_USER_CXX_SOURCES}
     ${MARATHON_RECOMP_UTILS_CXX_SOURCES}
     ${MARATHON_RECOMP_MOD_CXX_SOURCES}
+    ${MARATHON_RECOMP_XR_CXX_SOURCES}
     ${MARATHON_RECOMP_THIRDPARTY_SOURCES}
 )
 
@@ -415,6 +435,19 @@ if (MARATHON_RECOMP_D3D12)
             Microsoft::DirectXShaderCompiler
             Microsoft::DXIL
             dxgi
+    )
+endif()
+
+if (MARATHON_RECOMP_OPENXR)
+    find_package(OpenXR CONFIG REQUIRED)
+    target_compile_definitions(MarathonRecomp PRIVATE MARATHON_RECOMP_OPENXR)
+    target_include_directories(MarathonRecomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/xr/core")
+
+    # xr_d3d12.cpp includes plume's D3D12 backend, which uses the Agility SDK headers.
+    target_link_libraries(MarathonRecomp PRIVATE
+        OpenXR::openxr_loader
+        OpenXR::headers
+        Microsoft::DirectX-Headers
     )
 endif()
 
@@ -537,6 +570,12 @@ compile_pixel_shader(resolve_msaa_color_8x)
 compile_pixel_shader(resolve_msaa_depth_2x)
 compile_pixel_shader(resolve_msaa_depth_4x)
 compile_pixel_shader(resolve_msaa_depth_8x)
+
+# VR host shaders. D3D12 and SPIR-V only: they have no Metal versions.
+if (MARATHON_RECOMP_OPENXR)
+    compile_pixel_shader(xr_blit_ps)
+    compile_pixel_shader(xr_output_ps)
+endif()
 
 get_property(SHADER_HEADERS GLOBAL PROPERTY MARATHON_RECOMP_SHADER_HEADERS)
 set(SHADER_HEADER_CONTENT "#pragma once\n\n")

@@ -103,6 +103,11 @@ CONFIG_DEFINE_ENUM_LOCALISED("Video", ERadialBlur, RadialBlur, ERadialBlur::Orig
 CONFIG_DEFINE_ENUM_LOCALISED("Video", ECutsceneAspectRatio, CutsceneAspectRatio, ECutsceneAspectRatio::Original, false);
 CONFIG_DEFINE_ENUM_LOCALISED("Video", EUIAlignmentMode, UIAlignmentMode, EUIAlignmentMode::Edge, false);
 
+CONFIG_DEFINE("VR", bool, VREnabled, false, true);
+CONFIG_DEFINE("VR", float, VRRenderScale, 1.0f, true);
+CONFIG_DEFINE("VR", float, VRScreenDistance, 2.5f, false);
+CONFIG_DEFINE("VR", float, VRScreenWidth, 3.0f, false);
+
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysUnlockedDebugSettings, false, false);
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysExitVehicles, false, false);
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysHaveHighSpeed, false, false);

@@ -40,6 +40,7 @@
 #include <ui/options_menu.h>
 #include <user/config.h>
 #include <utils/host_thread.h>
+#include <xr/xr.h>
 #include <xxHashMap.h>
 
 #if defined(ASYNC_PSO_DEBUG) || defined(PSO_CACHING)
@@ -278,6 +279,25 @@ static uint32_t g_intermediaryBackBufferTextureHeight;
 static uint32_t g_intermediaryBackBufferTextureDescriptorIndex;
 
 static std::unique_ptr<RenderPipeline> g_gammaCorrectionPipeline;
+
+// VR: the gamma-corrected picture, stretched to the headset images' size and in
+// the format the OpenXR swapchains can be copied from. Copied into the headset's
+// image and scaled into the window.
+static std::unique_ptr<RenderTexture> g_vrOutputTexture;
+static std::unique_ptr<RenderFramebuffer> g_vrOutputFramebuffer;
+static uint32_t g_vrOutputTextureWidth;
+static uint32_t g_vrOutputTextureHeight;
+static uint32_t g_vrOutputTextureDescriptorIndex;
+static std::unique_ptr<RenderPipeline> g_vrOutputPipeline;
+static std::unique_ptr<RenderPipeline> g_vrMirrorPipeline;
+
+// The headset images acquired for the frame being presented. Written by the
+// presenting thread before it enqueues ExecuteCommandList, read by the render thread.
+static VRImages g_vrImages;
+
+// How the render thread drew the frame for the headset. Written by the render
+// thread before it signals g_executedCommandList, read by the presenting thread after.
+static VRFrameResult g_vrFrameResult;
 
 std::unique_ptr<RenderDescriptorSet> g_textureDescriptorSet;
 static std::unique_ptr<RenderDescriptorSet> g_samplerDescriptorSet;
@@ -1006,7 +1026,8 @@ static void CreateImGuiBackend()
 
 static void CheckSwapChain()
 {
-    g_swapChain->setVsyncEnabled(Config::VSync);
+    // In VR the headset paces the game; the window is only a mirror and must never block on vsync.
+    g_swapChain->setVsyncEnabled(Config::VSync && !VR::IsActive());
     g_swapChainValid &= !g_swapChain->needsResize();
 
     if (!g_swapChainValid)
@@ -1019,7 +1040,9 @@ static void CheckSwapChain()
         PurgeSurfaceVariantFramebuffers();
         g_swapChainValid = g_swapChain->resize();
 
-        Video::s_needsResize |= g_swapChainValid && (g_swapChain->getWidth() != previousWidth || g_swapChain->getHeight() != previousHeight);
+        // In VR the game's resolution does not follow the window.
+        Video::s_needsResize |= g_swapChainValid && !VR::IsActive() &&
+            (g_swapChain->getWidth() != previousWidth || g_swapChain->getHeight() != previousHeight);
 
         while (g_renderSemaphores.size() < g_swapChain->getTextureCount())
             g_renderSemaphores.emplace_back(g_device->createCommandSemaphore());
@@ -1048,7 +1071,9 @@ static void BeginCommandList()
     g_pipelineState.renderTargetFormat = BACKBUFFER_FORMAT;
     g_pipelineState.depthStencilFormat = RenderFormat::UNKNOWN;
 
-    if (g_swapChainValid)
+    // In VR the game renders into the intermediary texture, which is then copied
+    // to the headset, also while the window is minimised.
+    if (g_swapChainValid || VR::IsActive())
     {
         uint32_t width = Video::s_viewportWidth;
         uint32_t height = Video::s_viewportHeight;
@@ -1076,6 +1101,32 @@ static void BeginCommandList()
         }
 
         g_backBuffer->texture = g_intermediaryBackBufferTexture.get();
+
+        // VR: the output texture has the headset images' size, the game's
+        // picture being stretched into it.
+        uint32_t outputWidth = VR::GetRenderWidth();
+        uint32_t outputHeight = VR::GetRenderHeight();
+
+        if (VR::IsActive() && (g_vrOutputTextureWidth != outputWidth || g_vrOutputTextureHeight != outputHeight))
+        {
+            if (g_vrOutputTextureDescriptorIndex == NULL)
+                g_vrOutputTextureDescriptorIndex = g_textureDescriptorAllocator.allocate();
+
+            Video::WaitForGPU(); // Only when the headset's resolution changes.
+
+            g_vrOutputFramebuffer.reset();
+            g_vrOutputTexture = g_device->createTexture(RenderTextureDesc::Texture2D(outputWidth, outputHeight, 1, VR::GetImageFormat(), RenderTextureFlag::RENDER_TARGET));
+            g_textureDescriptorSet->setTexture(g_vrOutputTextureDescriptorIndex, g_vrOutputTexture.get(), RenderTextureLayout::SHADER_READ);
+
+            RenderFramebufferDesc framebufferDesc;
+            const RenderTexture* colorAttachment = g_vrOutputTexture.get();
+            framebufferDesc.colorAttachments = &colorAttachment;
+            framebufferDesc.colorAttachmentsCount = 1;
+            g_vrOutputFramebuffer = g_device->createFramebuffer(framebufferDesc);
+
+            g_vrOutputTextureWidth = outputWidth;
+            g_vrOutputTextureHeight = outputHeight;
+        }
     }
     else if (g_intermediaryBackBufferTexture != nullptr)
     {
@@ -1145,7 +1196,8 @@ using RenderInterfaceFunction = std::unique_ptr<RenderInterface>();
 static bool TryCreateHostDevice(std::vector<RenderInterfaceFunction*>& interfaceFunctions, bool graphicsApiRetry)
 {
 #ifdef MARATHON_RECOMP_D3D12
-    bool allowVulkanRedirection = true;
+    // Never silently move a VR session to Vulkan.
+    bool allowVulkanRedirection = !VR::IsInitialized();
 
     if (graphicsApiRetry)
     {
@@ -1173,7 +1225,14 @@ static bool TryCreateHostDevice(std::vector<RenderInterfaceFunction*>& interface
                 continue;
             }
 
-            g_device = g_interface->createDevice(Config::GraphicsDevice);
+            // The VR session's graphics API (D3D12 for now) on the GPU the runtime requires.
+            std::string vrAdapterName;
+#ifdef MARATHON_RECOMP_D3D12
+            if (VR::IsInitialized() && interfaceFunction == CreateD3D12Interface)
+                vrAdapterName = VR::GetAdapterName(g_interface.get());
+#endif
+
+            g_device = g_interface->createDevice(!vrAdapterName.empty() ? vrAdapterName : Config::GraphicsDevice.Value);
             if (g_device != nullptr)
             {
                 const RenderDeviceDescription &deviceDescription = g_device->getDescription();
@@ -1262,8 +1321,19 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
 
     GameWindow::Init(sdlVideoDriver);
 
+    // OpenXR must find the headset before the device exists: the runtime decides
+    // the GPU. The session uses the graphics API the game would pick (Vulkan under
+    // Wine or when chosen, D3D12 otherwise), and needs D3D12 for now; a retry
+    // after a crash stays flat.
+    bool vrVulkan = false;
+#ifdef MARATHON_RECOMP_D3D12
+    vrVulkan = DetectWine() || Config::GraphicsAPI == EGraphicsAPI::Vulkan;
+#endif
+    if (VR::s_requested && !graphicsApiRetry)
+        VR::Init(vrVulkan);
+
 #if defined(MARATHON_RECOMP_D3D12)
-    g_backend = (DetectWine() || Config::GraphicsAPI == EGraphicsAPI::Vulkan) ? Backend::VULKAN : Backend::D3D12;
+    g_backend =(DetectWine() || Config::GraphicsAPI == EGraphicsAPI::Vulkan) ? Backend::VULKAN : Backend::D3D12;
 #elif defined(MARATHON_RECOMP_METAL)
     g_backend = Config::GraphicsAPI == EGraphicsAPI::Vulkan ? Backend::VULKAN : Backend::METAL;
 #endif
@@ -1283,12 +1353,20 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
 
     if (!TryCreateHostDevice(interfaceFunctions, graphicsApiRetry))
     {
+        VR::Shutdown();
         return false;
     }
 
     if (g_device == nullptr)
     {
+        VR::Shutdown();
         return false;
+    }
+
+    if (VR::IsInitialized() && g_backend != Backend::D3D12)
+    {
+        LOGN_WARNING("[VR] D3D12 could not be used for the VR session. The game will run without VR.");
+        VR::Shutdown();
     }
 
 #ifdef MARATHON_RECOMP_D3D12
@@ -1347,6 +1425,14 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     g_copyQueue = g_device->createCommandQueue(RenderCommandListType::COPY);
     g_copyCommandList = g_copyQueue->createCommandList();
     g_copyCommandFence = g_device->createCommandFence();
+
+    // The session uses the direct queue, so the runtime orders its reads of the
+    // headset images after the render thread's copies into them.
+    if (VR::IsInitialized() && !VR::CreateSession(g_device.get(), g_queue.get()))
+    {
+        LOGN_WARNING("[VR] The OpenXR session could not be created. The game will run without VR.");
+        VR::Shutdown();
+    }
 
     if (g_backend == Backend::D3D12)
     {
@@ -1561,6 +1647,33 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
     desc.renderTargetCount = 1;
     g_gammaCorrectionPipeline = g_device->createGraphicsPipeline(desc);
+
+#ifdef MARATHON_RECOMP_OPENXR
+    if (VR::IsActive())
+    {
+        auto outputShader = CREATE_SHADER(xr_output_ps);
+
+        desc = {};
+        desc.pipelineLayout = g_pipelineLayout.get();
+        desc.vertexShader = g_copyShader.get();
+        desc.pixelShader = outputShader.get();
+        desc.renderTargetFormat[0] = VR::GetImageFormat();
+        desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+        desc.renderTargetCount = 1;
+        g_vrOutputPipeline = g_device->createGraphicsPipeline(desc);
+
+        auto mirrorShader = CREATE_SHADER(xr_blit_ps);
+
+        desc = {};
+        desc.pipelineLayout = g_pipelineLayout.get();
+        desc.vertexShader = g_copyShader.get();
+        desc.pixelShader = mirrorShader.get();
+        desc.renderTargetFormat[0] = BACKBUFFER_FORMAT;
+        desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+        desc.renderTargetCount = 1;
+        g_vrMirrorPipeline = g_device->createGraphicsPipeline(desc);
+    }
+#endif
 
     // NOTE: We initially allocate this on host memory to make the installer work, even if the 4 GB memory allocation fails.
     g_backBufferHolder = std::make_unique<GuestSurface>();
@@ -2373,7 +2486,14 @@ void Video::WaitOnSwapChain()
 {
     if (g_pendingWaitOnSwapChain)
     {
-        if (g_swapChainValid)
+        if (VR::IsActive())
+        {
+            // The headset paces the game; the poses located here belong to this frame.
+            g_presentWaitProfiler.Begin();
+            VR::BeginFrame();
+            g_presentWaitProfiler.End();
+        }
+        else if (g_swapChainValid)
         {
             g_presentWaitProfiler.Begin();
             g_swapChain->wait();
@@ -2503,6 +2623,14 @@ void Video::Present()
 
     DrawImGui();
 
+    if (VR::IsActive())
+    {
+        // Frames presented without DocMarathonState::Update (the installer, or
+        // the loading thread) begin their headset frame here.
+        VR::BeginFrame();
+        VR::AcquireImages(g_vrImages);
+    }
+
     g_renderQueue.enqueue(RenderCommands::ExecuteCommandList{});
 
     g_executedCommandList.wait(false);
@@ -2511,9 +2639,19 @@ void Video::Present()
     // Exclude GPU waits from CPU frame time
     g_cpuFrameProfiler.Pause();
 
+    // The copy into the headset image has been submitted; hand it to the compositor.
+    bool pacedByVR = false;
+    if (VR::IsActive())
+    {
+        pacedByVR = VR::EndFrame(g_vrFrameResult);
+        g_vrImages = {};
+    }
+
     if (g_swapChainValid)
     {
-        WaitOnSwapChain();
+        // In VR the headset paces the game; the window never waits.
+        if (!VR::IsActive())
+            WaitOnSwapChain();
 
         RenderCommandSemaphore* signalSemaphores[] = { g_renderSemaphores[g_backBufferIndex].get() };
         g_swapChainValid = g_swapChain->present(g_backBufferIndex, signalSemaphores, std::size(signalSemaphores));
@@ -2553,7 +2691,10 @@ void Video::Present()
 
     g_renderQueue.enqueue(RenderCommands::BeginCommandList{});
 
-    if (Config::FPS >= FPS_MIN && Config::FPS < FPS_MAX)
+    // While the headset paces the frames (at 60 a second, in its own cycles),
+    // the desktop limiter would only fight its clock; it caps the frames the
+    // headset does not pace.
+    if (!pacedByVR && Config::FPS >= FPS_MIN && Config::FPS < FPS_MAX)
     {
         using namespace std::chrono_literals;
 
@@ -2975,9 +3116,140 @@ static void SetRootDescriptor(const UploadAllocation& allocation, size_t index)
         commandList->setGraphicsRootDescriptor(allocation.buffer->at(allocation.offset), index);
 }
 
+static float ComputeGammaCorrection()
+{
+    float offset = (Config::Brightness - 0.5f) * 1.2f;
+    return 1.0f / std::clamp(0.85f + offset, 0.1f, 4.0f);
+}
+
+// VR: stretches the game's picture over the output texture, gamma-corrected,
+// and copies it into a headset image (when there is one).
+static void OutputVRImage(RenderTexture* target)
+{
+    auto& commandList = g_commandLists[g_frame];
+
+    struct
+    {
+        float gamma;
+        uint32_t textureDescriptorIndex;
+        float inverseOutputSize[2];
+    } constants;
+
+    constants.gamma = ComputeGammaCorrection();
+    constants.textureDescriptorIndex = g_intermediaryBackBufferTextureDescriptorIndex;
+    constants.inverseOutputSize[0] = 1.0f / float(g_vrOutputTextureWidth);
+    constants.inverseOutputSize[1] = 1.0f / float(g_vrOutputTextureHeight);
+
+    RenderTextureBarrier outputBarriers[] =
+    {
+        RenderTextureBarrier(g_intermediaryBackBufferTexture.get(), RenderTextureLayout::SHADER_READ),
+        RenderTextureBarrier(g_vrOutputTexture.get(), RenderTextureLayout::COLOR_WRITE)
+    };
+
+    commandList->barriers(RenderBarrierStage::GRAPHICS, outputBarriers, std::size(outputBarriers));
+    commandList->setGraphicsPipelineLayout(g_pipelineLayout.get());
+    commandList->setPipeline(g_vrOutputPipeline.get());
+    commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
+    commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 3);
+    SetRootDescriptor(g_uploadAllocators[g_frame].allocate<false>(&constants, sizeof(constants), 0x100), 2);
+    commandList->setFramebuffer(g_vrOutputFramebuffer.get());
+    commandList->setViewports(RenderViewport(0.0f, 0.0f, float(g_vrOutputTextureWidth), float(g_vrOutputTextureHeight)));
+    commandList->setScissors(RenderRect(0, 0, g_vrOutputTextureWidth, g_vrOutputTextureHeight));
+    commandList->drawInstanced(3, 1, 0, 0);
+
+    if (target != nullptr)
+    {
+        // The swapchain image is the sRGB sibling of the output texture's format,
+        // so the compositor decodes the gamma-encoded bytes as such.
+        RenderTextureBarrier copyBarriers[] =
+        {
+            RenderTextureBarrier(g_vrOutputTexture.get(), RenderTextureLayout::COPY_SOURCE),
+            RenderTextureBarrier(target, RenderTextureLayout::COPY_DEST)
+        };
+
+        commandList->barriers(RenderBarrierStage::COPY, copyBarriers, std::size(copyBarriers));
+        commandList->copyTexture(target, g_vrOutputTexture.get());
+
+        // OpenXR requires the image back in the render target state on release.
+        commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(target, RenderTextureLayout::COLOR_WRITE));
+    }
+
+    // The intermediary was transitioned outside the back buffer's layout tracking.
+    g_backBuffer->layout = RenderTextureLayout::UNKNOWN;
+}
+
+// VR: scales the output texture into the window. Follows OutputVRImage, whose
+// pipeline layout and descriptors it uses.
+static void MirrorVROutput()
+{
+    if (!g_swapChainValid)
+        return;
+
+    auto& commandList = g_commandLists[g_frame];
+    auto swapChainTexture = g_swapChain->getTexture(g_backBufferIndex);
+    uint32_t windowWidth = g_swapChain->getWidth();
+    uint32_t windowHeight = g_swapChain->getHeight();
+
+    struct
+    {
+        uint32_t textureDescriptorIndex;
+        uint32_t padding[3];
+        float destinationRect[4];
+    } mirrorConstants = {};
+
+    // Fit the picture into the window, keeping its aspect ratio.
+    float scale = std::min(float(windowWidth) / float(g_vrOutputTextureWidth), float(windowHeight) / float(g_vrOutputTextureHeight));
+    float mirrorWidth = float(g_vrOutputTextureWidth) * scale;
+    float mirrorHeight = float(g_vrOutputTextureHeight) * scale;
+    mirrorConstants.textureDescriptorIndex = g_vrOutputTextureDescriptorIndex;
+    mirrorConstants.destinationRect[0] = (float(windowWidth) - mirrorWidth) * 0.5f;
+    mirrorConstants.destinationRect[1] = (float(windowHeight) - mirrorHeight) * 0.5f;
+    mirrorConstants.destinationRect[2] = mirrorWidth;
+    mirrorConstants.destinationRect[3] = mirrorHeight;
+
+    auto& framebuffer = g_backBuffer->framebuffers[swapChainTexture];
+    if (!framebuffer)
+    {
+        RenderFramebufferDesc desc;
+        desc.colorAttachments = const_cast<const RenderTexture**>(&swapChainTexture);
+        desc.colorAttachmentsCount = 1;
+        framebuffer = g_device->createFramebuffer(desc);
+    }
+
+    RenderTextureBarrier mirrorBarriers[] =
+    {
+        RenderTextureBarrier(g_vrOutputTexture.get(), RenderTextureLayout::SHADER_READ),
+        RenderTextureBarrier(swapChainTexture, RenderTextureLayout::COLOR_WRITE)
+    };
+
+    commandList->barriers(RenderBarrierStage::GRAPHICS, mirrorBarriers, std::size(mirrorBarriers));
+    commandList->setPipeline(g_vrMirrorPipeline.get());
+    SetRootDescriptor(g_uploadAllocators[g_frame].allocate<false>(&mirrorConstants, sizeof(mirrorConstants), 0x100), 2);
+    commandList->setFramebuffer(framebuffer.get());
+    commandList->setViewports(RenderViewport(0.0f, 0.0f, float(windowWidth), float(windowHeight)));
+    commandList->setScissors(RenderRect(0, 0, windowWidth, windowHeight));
+    commandList->drawInstanced(3, 1, 0, 0);
+    commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::PRESENT));
+}
+
+// VR: the end of a frame. For now every frame goes to the floating screen.
+static void ExecuteVROutput()
+{
+    OutputVRImage(g_vrImages.screen);
+    MirrorVROutput();
+
+    g_vrFrameResult.mode = g_vrImages.screen != nullptr ? VRFrameMode::Flat : VRFrameMode::None;
+    g_vrFrameResult.views = {};
+    g_vrFrameResult.screenAspectRatio = float(Video::s_viewportWidth) / float(std::max(1u, Video::s_viewportHeight));
+}
+
 static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
 {
-    if (g_swapChainValid)
+    if (VR::IsActive() && g_vrOutputTexture != nullptr && g_backBuffer->texture == g_intermediaryBackBufferTexture.get())
+    {
+        ExecuteVROutput();
+    }
+    else if (g_swapChainValid)
     {
         auto swapChainTexture = g_swapChain->getTexture(g_backBufferIndex);
         if (g_backBuffer->texture == g_intermediaryBackBufferTexture.get())
@@ -2993,11 +3265,7 @@ static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
                 int32_t viewportHeight;
             } constants;
 
-            constants.gamma = 0.85f;
-
-            float offset = (Config::Brightness - 0.5f) * 1.2f;
-
-            constants.gamma = 1.0f / std::clamp(constants.gamma + offset, 0.1f, 4.0f);
+            constants.gamma = ComputeGammaCorrection();
             constants.textureDescriptorIndex = g_intermediaryBackBufferTextureDescriptorIndex;
 
             constants.viewportOffsetX = (static_cast<int32_t>(g_swapChain->getWidth()) - static_cast<int32_t>(Video::s_viewportWidth)) / 2;
@@ -3106,6 +3374,21 @@ RenderSampleCounts GetRenderSampleCount()
 
 void Video::ComputeViewportDimensions()
 {
+    if (VR::IsActive())
+    {
+        // The game draws for a 16:9 screen with as many pixels as an eye's image:
+        // its 2D (HUD, menus, movies) is laid out as on that screen, and the
+        // floating screen takes its shape. The headset's images are stretched
+        // from it. The window only mirrors the headset.
+        constexpr double aspectRatio = 16.0 / 9.0;
+        double pixels = double(VR::GetRenderWidth()) * double(VR::GetRenderHeight());
+
+        s_viewportHeight = std::max(2u, uint32_t(round(sqrt(pixels / aspectRatio))) & ~1u);
+        s_viewportWidth = std::max(2u, uint32_t(round(s_viewportHeight * aspectRatio)) & ~1u);
+        AspectRatioPatches::ComputeOffsets();
+        return;
+    }
+
     uint32_t width = g_swapChain->getWidth();
     uint32_t height = g_swapChain->getHeight();
     float aspectRatio = static_cast<float>(width) / static_cast<float>(height);
