@@ -1434,6 +1434,10 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
         VR::Shutdown();
     }
 
+    // The motion controllers join the first player's pads.
+    if (VR::IsActive())
+        HID::AttachVRGamepad();
+
     if (g_backend == Backend::D3D12)
     {
         g_discardCommandList = g_queue->createCommandList();

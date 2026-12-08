@@ -1,6 +1,7 @@
 #include "peripheral_user.h"
 #include <hid/message/messages.h>
 #include <hid/peripheral/keyboard.h>
+#include <hid/peripheral/vr_gamepad.h>
 #include <hid/hid.h>
 #include <os/logger.h>
 
@@ -123,7 +124,20 @@ namespace HID
 
     bool PeripheralUser::IsFree() const
     {
-        return !m_IsLocked && m_Observees.empty();
+        if (m_IsLocked)
+            return false;
+
+        // VR: the motion controllers join the first user without taking its
+        // place, so a pad connected later still becomes the first player's.
+        for (const auto& wpPeripheral : m_Observees)
+        {
+            const auto spPeripheral = wpPeripheral.lock();
+
+            if (!spPeripheral || spPeripheral->GetID() != VRGamepad::ID)
+                return false;
+        }
+
+        return true;
     }
 
     bool PeripheralUser::OnBroadcastMessage(IMessage& io_rMessage)

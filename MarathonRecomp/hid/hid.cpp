@@ -1,6 +1,8 @@
 #include "hid.h"
+#include <hid/peripheral/vr_gamepad.h>
 #include <ui/game_window.h>
 #include <user/config.h>
+#include <xr/xr.h>
 
 namespace HID
 {
@@ -20,6 +22,14 @@ namespace HID
             };
 
             *out_pState = state;
+
+            // VR: holding both thumbsticks in on any of the first player's pads
+            // for a second recentres the view.
+            if (in_userIndex == 0)
+            {
+                constexpr uint16_t bothThumbsticks = XAMINPUT_GAMEPAD_LEFT_THUMB | XAMINPUT_GAMEPAD_RIGHT_THUMB;
+                VR::UpdateRecenterButtons((state.Gamepad.wButtons & bothThumbsticks) == bothThumbsticks);
+            }
 
             return true;
         }
@@ -67,6 +77,15 @@ namespace HID
 
     bool IsInputAllowed()
     {
-        return GameWindow::s_isFocused || Config::AllowBackgroundInput;
+        // In VR the player looks at the headset, not the window; the headset's focus is what counts.
+        return GameWindow::s_isFocused || Config::AllowBackgroundInput || VR::IsInputFocused();
+    }
+
+    void AttachVRGamepad()
+    {
+        if (GetManager()->Find(VRGamepad::ID))
+            return;
+
+        GetManager()->GetUser(0)->Attach(std::make_shared<VRGamepad>());
     }
 }

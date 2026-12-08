@@ -226,6 +226,18 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   - A pacing thread always owns xrWaitFrame, xrBeginFrame and xrEndFrame. The game hands frames over in `VR::EndFrame`.
   - Game frames are scheduled 60 a second in headset cycles (`GetCyclesPerGameFrame`): 2 cycles per frame at 120 Hz, and alternately 1 and 2 at 90 Hz. Use 120 Hz.
 - **`xr_d3d12.*` and `xr_input.*`** are unchanged from Unleashed.
+  - `xr_input.cpp` maps the controllers to an Xbox pad by physical position. The full layout is in `xr_input.h`.
+  - It syncs them once per headset frame, in `VR::BeginFrame`.
+
+### Input: `hid/`
+- **`hid/peripheral/vr_gamepad.h`:** a `VRGamepad` peripheral, ID `HID_MAKE_PERIPHERAL_ID(3)`, type Gamepad, vendor Xbox.
+  - Once the session exists, `Video::CreateHostDevice` calls `HID::AttachVRGamepad()`, which attaches it to user 0.
+  - `PeripheralUser::GetState` merges it with any real pad. `SetVibration` rumbles the hands through `VR::SetRumble`.
+  - Its input only counts while the headset has focus.
+- **`PeripheralUser::IsFree`** ignores it, so a pad plugged in later still becomes player 1.
+- **`PeripheralManagerSDL`** sets a player index on SDL pads only.
+- **`HID::IsInputAllowed`** is also true while the headset has focus. In VR the window is usually not focused.
+- **Recentre:** `HID::GetState` for user 0 passes "both thumbsticks held" to `VR::UpdateRecenterButtons`. Holding both on any of player 1's pads for a second recentres the view.
 
 ### Renderer hooks: `gpu/video.cpp`
 Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that file's statics. Game-specific VR code from Phase 3 on goes into `gpu/video_vr.cpp`.
@@ -254,8 +266,9 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 ### Status
 **Phase 1** is committed and confirmed in the headset: the floating screen on D3D12, tested on Quest 3 through Virtual Desktop.
 
+**Phase 2** is committed and confirmed in the headset: the motion controllers as player 1's pad, with rumble and recentring.
+
 Next phases:
-- **Phase 2:** controllers, through a `VRGamepad` HID peripheral.
 - **Phase 3:** camera discovery and markers.
 - **Phase 4:** stereo by frame replay.
 - **Phase 5:** HUD panel and UI.

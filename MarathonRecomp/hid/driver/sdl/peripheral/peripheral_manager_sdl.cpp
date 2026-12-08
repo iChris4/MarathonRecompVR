@@ -93,7 +93,11 @@ namespace HID
             if (pPeripheral->GetType() != PeripheralType::Gamepad)
                 return false;
 
-            const auto pGamepad = static_cast<GamepadSDL*>(pPeripheral);
+            // Only SDL gamepads have a player index (the VR controllers are a gamepad too).
+            const auto pGamepad = dynamic_cast<GamepadSDL*>(pPeripheral);
+
+            if (!pGamepad)
+                return false;
 
             SDL_SetGamepadPlayerIndex(pGamepad->GetContext<SDL_Gamepad>(), pMsgSetGamepadUser->UserID);
         }

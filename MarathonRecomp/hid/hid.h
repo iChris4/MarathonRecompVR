@@ -12,4 +12,7 @@ namespace HID
     bool GetCapabilities(uint32_t in_userIndex, XAMINPUT_CAPABILITIES* out_pCapabilities);
 
     bool IsInputAllowed();
+
+    // VR: adds the motion controllers to the first player's pads, once a VR session exists.
+    void AttachVRGamepad();
 }
