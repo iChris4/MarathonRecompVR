@@ -9,6 +9,7 @@
 #include <user/config.h>
 #include <user/paths.h>
 #include <xr/xr.h>
+#include <xr/xr_math.h>
 
 #include <atomic>
 #include <chrono>
@@ -480,12 +481,39 @@ static bool g_vrMainViewValid;
 static float g_vrMainView[16];
 static VRCameraSnapshot g_vrMainCamera;
 
-// The patch of the draw being made: clip' = clip * C on WVP, P and VP.
+// The patch of the draw being made: clip' = clip * C on WVP, P and VP. Cached
+// for the camera applied (its serial), the eye (-1 for the desktop test) and
+// the test's offset.
 static VRMatrix g_vrPatch;
 static bool g_vrPatchValid;
 static uint32_t g_vrPatchSerial = UINT32_MAX;
+static int32_t g_vrPatchEye = -1;
 static float g_vrPatchOffset;
 static const VRShaderInfo* g_vrPatchShader;
+
+// Stereo: the frame is drawn for the left eye as the game's commands run, then
+// for the right eye in video.cpp's replay of them.
+static bool g_vrStereo;
+static uint32_t g_vrEye;
+static bool g_vrReplaying;
+static bool g_vrFrameImmersive; // The right eye was drawn too.
+static uint32_t g_vrStereoPatchedDraws; // The left eye's.
+
+// The headset's views, read at the frame's first draw through a main camera
+// and kept for both eyes: each eye's transform from the game camera's view
+// space, and its frustum (XrProjectionFrustumTerms).
+static bool g_vrViewsLatched;
+static VRViews g_vrViews;
+static VRMatrix g_vrEyeFromView[2];
+static double g_vrEyeFrustum[2][4];
+
+// Split screen: each screen has its own main camera. A frame that applies more
+// than one main camera object is drawn flat (the patch stops when the second
+// appears), and so are the next ones until a second has passed without one.
+static constexpr uint32_t VR_SPLIT_SCREEN_HOLD_FRAMES = 60;
+static uint32_t g_vrFrameMainCamera;
+static bool g_vrSplitScreenFrame;
+static uint32_t g_vrSplitScreenHold;
 
 // One pass of the frame, for the detailed log: a world pass (between the
 // markers) or a run of draws outside them into the same target.
@@ -536,6 +564,9 @@ struct VRStatistics
     uint32_t perspectiveOutside = 0;
     uint32_t patchedDraws = 0;
     uint32_t patchedOutside = 0;
+    uint32_t immersiveFrames = 0;
+    uint32_t flatFrames = 0;
+    uint32_t splitScreenFrames = 0;
     uint32_t projectionChecks = 0;
     float projectionDifferenceRows = 0.0f;
     float projectionDifferenceColumns = 0.0f;
@@ -565,9 +596,19 @@ bool VRIsAnalysingDraws()
     return g_vrAnalysing;
 }
 
-void VRBeginRenderFrame()
+void VRBeginRenderFrame(bool stereo)
 {
     g_vrAnalysing = VR::IsActive() || Config::VRDiagnostics || Config::VRDebugEyeOffset != 0.0f;
+
+    g_vrStereo = stereo && g_vrSplitScreenHold == 0;
+    g_vrEye = 0;
+    g_vrReplaying = false;
+    g_vrFrameImmersive = false;
+    g_vrStereoPatchedDraws = 0;
+    g_vrViewsLatched = false;
+    g_vrViews = {};
+    g_vrFrameMainCamera = 0;
+    g_vrSplitScreenFrame = false;
 
     // The desktop stereo test: the world's cameras swing sideways by up to
     // [VR] VRDebugEyeOffset game units each way, there and back in 4 s.
@@ -645,6 +686,12 @@ static void LogVRStatistics()
     LOGFN("[VR] Last 5 s: {} frames, {} world passes ({} nested). Draws {}, through a camera {} (perspective {}, of which outside the world passes {}); patched {} ({} outside the world passes).",
         s.frames, s.worldPasses, s.nestedPasses, s.draws, s.cameraDraws, s.perspectiveDraws, s.perspectiveOutside, s.patchedDraws, s.patchedOutside);
 
+    if (s.immersiveFrames != 0 || s.flatFrames != 0)
+    {
+        LOGFN("[VR] Last 5 s, headset: {} frames drawn per eye, {} on the floating screen ({} with several main cameras: split screen).",
+            s.immersiveFrames, s.flatFrames, s.splitScreenFrames);
+    }
+
     LOGFN("[VR] Last 5 s, marker checks (the camera's matrix by rows or by columns as the registers): projection {} (largest difference from c84 {:.2g} by rows, {:.2g} by columns), view {} (from c76 {:.2g}, {:.2g}).",
         s.projectionChecks, s.projectionDifferenceRows, s.projectionDifferenceColumns,
         s.viewChecks, s.viewDifferenceRows, s.viewDifferenceColumns);
@@ -721,6 +768,27 @@ void VREndRenderFrame()
     VRStatistics& s = g_vrStatistics;
     s.frames++;
 
+    if (g_vrSplitScreenFrame)
+    {
+        if (g_vrSplitScreenHold == 0 && VR::IsActive())
+            LOGN("[VR] Several main cameras (split screen): drawn on the floating screen.");
+
+        g_vrSplitScreenHold = VR_SPLIT_SCREEN_HOLD_FRAMES;
+        s.splitScreenFrames++;
+    }
+    else if (g_vrSplitScreenHold > 0 && --g_vrSplitScreenHold == 0 && VR::IsActive())
+    {
+        LOGN("[VR] One main camera again: drawn per eye.");
+    }
+
+    if (VR::IsActive())
+    {
+        if (g_vrFrameImmersive)
+            s.immersiveFrames++;
+        else
+            s.flatFrames++;
+    }
+
     if (Config::VRDiagnostics)
     {
         auto now = std::chrono::steady_clock::now();
@@ -757,8 +825,17 @@ void VRProcSetCamera(uint32_t slot)
     g_vrCameraType = g_vrPassDepth > 0 ? g_vrPassCameraIndex : UINT32_MAX;
     g_vrCameraSerial++;
 
-    if (!g_vrAnalysing)
+    if (!g_vrAnalysing || g_vrReplaying)
         return;
+
+    // Split screen: a second main camera object in the frame.
+    if (g_vrPassDepth > 0 && g_vrPassCameraIndex == 0)
+    {
+        if (g_vrFrameMainCamera == 0)
+            g_vrFrameMainCamera = g_vrCamera.guestAddress;
+        else if (g_vrFrameMainCamera != g_vrCamera.guestAddress)
+            g_vrSplitScreenFrame = true;
+    }
 
     std::string key = g_vrCamera.name;
 
@@ -781,14 +858,14 @@ void VRProcBeginPass(uint32_t cameraIndex, uint32_t modeFlags, uint32_t passFlag
 {
     if (g_vrPassDepth++ > 0)
     {
-        g_vrStatistics.nestedPasses++;
+        g_vrStatistics.nestedPasses += !g_vrReplaying;
         return;
     }
 
     g_vrPassCameraIndex = cameraIndex;
     g_vrPassModeFlags = modeFlags;
     g_vrPassFlags = passFlags;
-    g_vrStatistics.worldPasses++;
+    g_vrStatistics.worldPasses += !g_vrReplaying;
     g_vrNewPass = true;
 }
 
@@ -828,15 +905,51 @@ static void CompareVRMatrix(const float* matrix, const uint32_t* constants, int1
     }
 }
 
-// C = P^-1 * E * P for the camera applied, E moving the eye along the view's
-// x axis by the offset.
-static bool UpdateVRPatch(float offset)
+// The headset's views for the frame, once (both eyes use them). False when the
+// headset has none to give (not tracking yet): the frame is drawn flat.
+static bool LatchVRViews()
 {
-    if (g_vrPatchSerial == g_vrCameraSerial && g_vrPatchOffset == offset)
+    if (g_vrViewsLatched)
+        return g_vrViews.valid;
+
+    g_vrViewsLatched = true;
+    VR::GetViews(g_vrViews);
+
+    if (!g_vrViews.valid)
+        return false;
+
+    float unitsPerMeter = std::clamp(Config::VRWorldScale.Value, 1.0f, 10000.0f);
+
+    for (int i = 0; i < 2; i++)
+    {
+        const VRViews::Eye& eye = g_vrViews.eyes[i];
+        XrMatrix eyeFromView = XrMatrixEyeFromView(eye.orientation, eye.position, unitsPerMeter);
+        g_vrEyeFromView[i] = VRMatrixFromFloats(eyeFromView.m);
+
+        float terms[4];
+        XrProjectionFrustumTerms(eye.angleLeft, eye.angleRight, eye.angleUp, eye.angleDown, terms);
+
+        for (int j = 0; j < 4; j++)
+            g_vrEyeFrustum[i][j] = terms[j];
+    }
+
+    return true;
+}
+
+// C = P^-1 * E * P' for the camera applied (row vectors: clip' = clip * C).
+// In stereo, E is the eye's transform from the camera's view space and P' the
+// camera's projection with the eye's frustum; for the desktop test, E moves
+// the eye along the view's x axis by the offset and P' = P.
+static bool UpdateVRPatch()
+{
+    int32_t eye = g_vrStereo ? int32_t(g_vrEye) : -1;
+
+    if (g_vrPatchSerial == g_vrCameraSerial && g_vrPatchEye == eye && g_vrPatchOffset == g_vrDebugEyeOffset)
         return g_vrPatchValid;
 
     g_vrPatchSerial = g_vrCameraSerial;
-    g_vrPatchOffset = offset;
+    g_vrPatchEye = eye;
+    g_vrPatchOffset = g_vrDebugEyeOffset;
     g_vrPatchValid = false;
 
     VRMatrix projection = VRProjectionToRowVectors(g_vrCamera.projection);
@@ -845,13 +958,61 @@ static bool UpdateVRPatch(float offset)
     if (!VRMatrixInvert(projection, inverseProjection))
         return false;
 
-    VRMatrix eye = VRMatrixIdentity();
-    eye.m[3][0] = -offset;
+    VRMatrix eyeFromView = VRMatrixIdentity();
+    VRMatrix eyeProjection = projection;
 
-    g_vrPatch = VRMatrixMultiply(VRMatrixMultiply(inverseProjection, eye), projection);
+    if (eye >= 0)
+    {
+        eyeFromView = g_vrEyeFromView[eye];
+
+        // The eye's frustum with the game's depth terms (its near and far
+        // planes, and reverse Z). x and y keep the game's signs, the
+        // off-centre terms its handedness (w = -z for a right-handed view).
+        const double* frustum = g_vrEyeFrustum[eye];
+        double signX = projection.m[0][0] < 0.0 ? -1.0 : 1.0;
+        double signY = projection.m[1][1] < 0.0 ? -1.0 : 1.0;
+        double signW = projection.m[2][3] > 0.0 ? -1.0 : 1.0;
+
+        eyeProjection.m[0][0] = signX * frustum[0];
+        eyeProjection.m[1][1] = signY * frustum[1];
+        eyeProjection.m[2][0] = signX * signW * frustum[2];
+        eyeProjection.m[2][1] = signY * signW * frustum[3];
+    }
+    else
+    {
+        eyeFromView.m[3][0] = -g_vrDebugEyeOffset;
+    }
+
+    g_vrPatch = VRMatrixMultiply(VRMatrixMultiply(inverseProjection, eyeFromView), eyeProjection);
     g_vrPatchValid = true;
 
     return true;
+}
+
+bool VRIsStereoFrame(VRViews& views)
+{
+    if (!g_vrStereo || g_vrSplitScreenFrame || !g_vrViewsLatched || !g_vrViews.valid || g_vrStereoPatchedDraws == 0)
+        return false;
+
+    views = g_vrViews;
+    return true;
+}
+
+void VRBeginReplay()
+{
+    // The camera state as the frame began; the recorded markers rebuild it.
+    g_vrReplaying = true;
+    g_vrEye = 1;
+    g_vrPassDepth = 0;
+    g_vrCameraValid = false;
+    g_vrCameraType = UINT32_MAX;
+}
+
+void VREndReplay()
+{
+    g_vrReplaying = false;
+    g_vrEye = 0;
+    g_vrFrameImmersive = true;
 }
 
 bool VROnDraw(const VRDrawState& state)
@@ -863,9 +1024,32 @@ bool VROnDraw(const VRDrawState& state)
     bool perspective = usesCamera && IsVRPerspective(*info, state.vertexShaderConstants);
     bool inPass = g_vrPassDepth > 0;
 
+    // The patch: perspective draws through a main camera, in its world pass
+    // or after it (the render state keeps the camera). In stereo, from the
+    // first one on, with the headset's views (the frame is flat without).
+    bool patch = false;
+
+    if (perspective && !twoD && g_vrCameraValid && IsVRMainCameraType(g_vrCameraType) && g_vrCamera.projectionType == 0)
+    {
+        if (g_vrStereo)
+            patch = !g_vrSplitScreenFrame && LatchVRViews() && UpdateVRPatch();
+        else if (g_vrDebugEyeOffset != 0.0f)
+            patch = UpdateVRPatch();
+    }
+
+    if (patch)
+        g_vrPatchShader = info;
+
+    if (g_vrReplaying)
+        return patch;
+
+    g_vrStereoPatchedDraws += patch && g_vrStereo;
+
     s.draws++;
     s.cameraDraws += usesCamera;
     s.perspectiveDraws += perspective;
+    s.patchedDraws += patch;
+    s.patchedOutside += patch && !inPass;
 
     if (perspective && !inPass)
     {
@@ -877,19 +1061,6 @@ bool VROnDraw(const VRDrawState& state)
             s.outside[fmt::format("{} | camera {} ({}) | into {}", file, g_vrCameraValid ? g_vrCamera.name : "-",
                 g_vrCameraType != UINT32_MAX ? GetVRCameraTypeName(g_vrCameraType) : "-", GetVRResourceName(state.renderTarget))]++;
         }
-    }
-
-    // The patch: perspective draws through a main camera, in its world pass
-    // or after it (the render state keeps the camera).
-    bool patch = false;
-
-    if (g_vrDebugEyeOffset != 0.0f && perspective && !twoD && g_vrCameraValid && IsVRMainCameraType(g_vrCameraType) &&
-        g_vrCamera.projectionType == 0 && UpdateVRPatch(g_vrDebugEyeOffset))
-    {
-        g_vrPatchShader = info;
-        patch = true;
-        s.patchedDraws++;
-        s.patchedOutside += !inPass;
     }
 
     if (!Config::VRDiagnostics)

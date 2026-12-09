@@ -300,6 +300,17 @@ static VRImages g_vrImages;
 // thread before it signals g_executedCommandList, read by the presenting thread after.
 static VRFrameResult g_vrFrameResult;
 
+// VR stereo: the frame's commands are recorded as the render thread runs them,
+// drawing the left eye, then run again from the state the frame began in for
+// the right eye (ExecuteVROutput). Render thread only.
+static bool g_vrRecording;
+static std::vector<RenderCommand> g_vrRecordedCommands;
+
+// VR: the draw being made has its vertex constants patched, and the constants
+// bound were patched (so the next draw must upload its own).
+static bool g_vrPatchDraw;
+static bool g_vrPatchedConstantsBound;
+
 std::unique_ptr<RenderDescriptorSet> g_textureDescriptorSet;
 static std::unique_ptr<RenderDescriptorSet> g_samplerDescriptorSet;
 
@@ -1847,6 +1858,21 @@ static void ProcRenderCommand(const RenderCommands::UnlockTextureRect& args)
     g_commandLists[g_frame]->copyTextureRegion(
         RenderTextureCopyLocation::Subresource(args.texture->texture, 0),
         RenderTextureCopyLocation::PlacedFootprint(allocation.buffer, args.texture->format, args.texture->width, args.texture->height, 1, pitch / RenderFormatSize(args.texture->format), allocation.offset));
+
+    // VR: the right eye's replay uploads the same bytes again, from the upload
+    // memory (kept until the frame's command list has run).
+    if (g_vrRecording)
+        g_vrRecordedCommands.emplace_back(RenderCommands::VRReplayUpload{ args.texture, allocation.buffer, allocation.offset, pitch });
+}
+
+static void ProcRenderCommand(const RenderCommands::VRReplayUpload& args)
+{
+    AddBarrier(args.texture, RenderTextureLayout::COPY_DEST);
+    FlushBarriers();
+
+    g_commandLists[g_frame]->copyTextureRegion(
+        RenderTextureCopyLocation::Subresource(args.texture->texture, 0),
+        RenderTextureCopyLocation::PlacedFootprint(args.buffer, args.texture->format, args.texture->width, args.texture->height, 1, args.pitch / RenderFormatSize(args.texture->format), args.offset));
 }
 
 static const char *DeviceTypeName(RenderDeviceType type)
@@ -3238,21 +3264,140 @@ static void MirrorVROutput()
     commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::PRESENT));
 }
 
-// VR: the end of a frame. For now every frame goes to the floating screen.
+// VR stereo: the render thread's state as the frame began (BeginCommandList),
+// which the right eye's replay starts from. The textures' layouts and the
+// surfaces' copies are not part of it: they follow the commands, and the
+// frame ends with its copies made (ExecutePendingStretchRectCommands).
+struct VRFrameStartState
+{
+    GuestSurface* renderTarget = nullptr;
+    GuestSurface* depthStencil = nullptr;
+    RenderViewport viewport;
+    PipelineState pipelineState;
+    int32_t depthBias = 0;
+    float slopeScaledDepthBias = 0.0f;
+    uint32_t vertexShaderConstants[std::size(g_vertexShaderConstants)]{};
+    uint32_t pixelShaderConstants[std::size(g_pixelShaderConstants)]{};
+    SharedConstants sharedConstants;
+    GuestTexture* textures[std::size(g_textures)]{};
+    RenderSamplerDesc samplerDescs[std::size(g_samplerDescs)];
+    bool scissorTestEnable = false;
+    RenderRect scissorRect;
+    RenderVertexBufferView vertexBufferViews[std::size(g_vertexBufferViews)];
+    RenderInputSlot inputSlots[std::size(g_inputSlots)];
+    RenderIndexBufferView indexBufferView;
+    std::vector<SurfaceVariantClearState> variantClears;
+};
+
+static VRFrameStartState g_vrFrameStart;
+
+static void SnapshotVRFrameStart()
+{
+    auto& s = g_vrFrameStart;
+    s.renderTarget = g_renderTarget;
+    s.depthStencil = g_depthStencil;
+    s.viewport = g_viewport;
+    s.pipelineState = g_pipelineState;
+    s.depthBias = g_depthBias;
+    s.slopeScaledDepthBias = g_slopeScaledDepthBias;
+    memcpy(s.vertexShaderConstants, g_vertexShaderConstants, sizeof(g_vertexShaderConstants));
+    memcpy(s.pixelShaderConstants, g_pixelShaderConstants, sizeof(g_pixelShaderConstants));
+    s.sharedConstants = g_sharedConstants;
+    std::copy(std::begin(g_textures), std::end(g_textures), s.textures);
+    std::copy(std::begin(g_samplerDescs), std::end(g_samplerDescs), s.samplerDescs);
+    s.scissorTestEnable = g_scissorTestEnable;
+    s.scissorRect = g_scissorRect;
+    std::copy(std::begin(g_vertexBufferViews), std::end(g_vertexBufferViews), s.vertexBufferViews);
+    std::copy(std::begin(g_inputSlots), std::end(g_inputSlots), s.inputSlots);
+    s.indexBufferView = g_indexBufferView;
+    SnapshotSurfaceVariantClears(s.variantClears);
+}
+
+// Puts the frame's starting state back, and the command list's bindings the
+// frame began with (BeginCommandList), for the right eye's replay.
+static void RestoreVRFrameStart()
+{
+    const auto& s = g_vrFrameStart;
+    g_renderTarget = s.renderTarget;
+    g_depthStencil = s.depthStencil;
+    g_framebuffer = nullptr;
+    g_viewport = s.viewport;
+    g_pipelineState = s.pipelineState;
+    g_depthBias = s.depthBias;
+    g_slopeScaledDepthBias = s.slopeScaledDepthBias;
+    memcpy(g_vertexShaderConstants, s.vertexShaderConstants, sizeof(g_vertexShaderConstants));
+    memcpy(g_pixelShaderConstants, s.pixelShaderConstants, sizeof(g_pixelShaderConstants));
+    g_sharedConstants = s.sharedConstants;
+    std::copy(std::begin(s.textures), std::end(s.textures), g_textures);
+    std::copy(std::begin(s.samplerDescs), std::end(s.samplerDescs), g_samplerDescs);
+    g_scissorTestEnable = s.scissorTestEnable;
+    g_scissorRect = s.scissorRect;
+    std::copy(std::begin(s.vertexBufferViews), std::end(s.vertexBufferViews), g_vertexBufferViews);
+    std::copy(std::begin(s.inputSlots), std::end(s.inputSlots), g_inputSlots);
+    g_indexBufferView = s.indexBufferView;
+    RestoreSurfaceVariantClears(s.variantClears);
+
+    g_dirtyStates = DirtyStates(true);
+    g_vrPatchDraw = false;
+    g_vrPatchedConstantsBound = false;
+
+    auto& commandList = g_commandLists[g_frame];
+    commandList->setGraphicsPipelineLayout(g_pipelineLayout.get());
+    commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
+    commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 1);
+    commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 2);
+    commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 3);
+    commandList->setGraphicsDescriptorSet(g_conditionalSurveyDescriptorSet.get(), 4);
+}
+
+// Runs the recorded commands again (defined after every ProcRenderCommand).
+static void ReplayVRCommands();
+
+// Draws the recorded frame again from the state it began in: the right eye.
+static void ReplayVRFrame()
+{
+    RestoreVRFrameStart();
+    VRBeginReplay();
+    ReplayVRCommands();
+    VREndReplay();
+}
+
+// VR: the end of a frame. A frame that drew the world through the headset's
+// views (the left eye, as the game's commands ran; video_vr.cpp) is drawn
+// again from its recording for the right eye and shown with head tracking.
+// Other frames (menus, movies, loading, split screen) go to the floating screen.
 static void ExecuteVROutput()
 {
-    OutputVRImage(g_vrImages.screen);
-    MirrorVROutput();
+    VRViews views;
+    bool immersive = g_vrRecording && g_vrImages.eyes[0] != nullptr && g_vrImages.eyes[1] != nullptr && VRIsStereoFrame(views);
 
-    g_vrFrameResult.mode = g_vrImages.screen != nullptr ? VRFrameMode::Flat : VRFrameMode::None;
-    g_vrFrameResult.views = {};
+    g_vrRecording = false;
+
+    if (immersive)
+    {
+        OutputVRImage(g_vrImages.eyes[0]);
+        MirrorVROutput();
+
+        ReplayVRFrame();
+        OutputVRImage(g_vrImages.eyes[1]);
+
+        g_vrFrameResult.mode = VRFrameMode::Immersive;
+        g_vrFrameResult.views = views;
+    }
+    else
+    {
+        OutputVRImage(g_vrImages.screen);
+        MirrorVROutput();
+
+        g_vrFrameResult.mode = g_vrImages.screen != nullptr ? VRFrameMode::Flat : VRFrameMode::None;
+        g_vrFrameResult.views = {};
+    }
+
     g_vrFrameResult.screenAspectRatio = float(Video::s_viewportWidth) / float(std::max(1u, Video::s_viewportHeight));
 }
 
 static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
 {
-    VREndRenderFrame();
-
     if (VR::IsActive() && g_vrOutputTexture != nullptr && g_backBuffer->texture == g_intermediaryBackBufferTexture.get())
     {
         ExecuteVROutput();
@@ -3262,6 +3407,10 @@ static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
         auto swapChainTexture = g_swapChain->getTexture(g_backBufferIndex);
         if (g_backBuffer->texture == g_intermediaryBackBufferTexture.get())
         {
+            // [VR] VRDebugReplay: the desktop test of the right eye's replay.
+            if (g_vrRecording)
+                ReplayVRFrame();
+
             struct
             {
                 float gamma;
@@ -3315,6 +3464,10 @@ static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
         }
     }
 
+    g_vrRecording = false;
+    g_vrRecordedCommands.clear();
+    VREndRenderFrame();
+
     auto &commandList = g_commandLists[g_frame];
     commandList->writeTimestamp(g_queryPools[g_frame].get(), 1);
     commandList->end();
@@ -3347,7 +3500,17 @@ static void ProcRenderCommand(const RenderCommands::BeginCommandList& cmd)
     g_renderFrame = g_frame;
     DestructTempResources();
     BeginCommandList();
-    VRBeginRenderFrame();
+
+    // VR: the frame is recorded, to be drawn again for the right eye (and
+    // flat, for [VR] VRDebugReplay's desktop test).
+    bool stereo = VR::IsActive() && g_vrOutputTexture != nullptr && g_backBuffer->texture == g_intermediaryBackBufferTexture.get();
+    g_vrRecording = stereo || (Config::VRDebugReplay && !VR::IsActive() && g_backBuffer->texture == g_intermediaryBackBufferTexture.get());
+    g_vrRecordedCommands.clear();
+
+    if (g_vrRecording)
+        SnapshotVRFrameStart();
+
+    VRBeginRenderFrame(stereo);
 }
 
 static GuestSurface* GetBackBuffer()
@@ -4176,11 +4339,6 @@ static void ProcRenderCommand(const RenderCommands::AddPipeline& args)
     }
 }
 
-// VR: the draw being made has its vertex constants patched, and the constants
-// bound were patched (so the next draw must upload its own).
-static bool g_vrPatchDraw;
-static bool g_vrPatchedConstantsBound;
-
 // VR: looks at each draw before its state is flushed (video_vr.cpp).
 static void PrepareVRDraw()
 {
@@ -4507,6 +4665,30 @@ static void ProcRenderCommand(const RenderCommands::VREndPass& args)
     VRProcEndPass();
 }
 
+// VR: a command of the frame being recorded (g_vrRecording), before it runs.
+static void RecordVRCommand(const RenderCommand& command)
+{
+    // Run once only: resources are destroyed and pipelines added once, texture
+    // uploads are recorded as they run (VRReplayUpload), and the frame's ends
+    // are its own.
+    if (std::holds_alternative<RenderCommands::DestructResource>(command) ||
+        std::holds_alternative<RenderCommands::UnlockTextureRect>(command) ||
+        std::holds_alternative<RenderCommands::AddPipeline>(command) ||
+        std::holds_alternative<RenderCommands::BeginCommandList>(command) ||
+        std::holds_alternative<RenderCommands::ExecuteCommandList>(command))
+    {
+        return;
+    }
+
+    g_vrRecordedCommands.push_back(command);
+}
+
+static void ReplayVRCommands()
+{
+    for (const auto& command : g_vrRecordedCommands)
+        std::visit([](const auto& cmd) { ProcRenderCommand(cmd); }, command);
+}
+
 static HostThread g_renderThread("Render Thread", []
     {
         HostThread::SetCurrentThreadPriority(HostThreadPriority::High);
@@ -4522,7 +4704,12 @@ static HostThread g_renderThread("Render Thread", []
                 ctx = std::make_unique<GuestThreadContext>(0);
 
             for (size_t i = 0; i < count; i++)
+            {
+                if (g_vrRecording)
+                    RecordVRCommand(commands[i]);
+
                 std::visit([](const auto& cmd) { ProcRenderCommand(cmd); }, commands[i]);
+            }
         }
     });
 

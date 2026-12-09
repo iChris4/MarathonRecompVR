@@ -7,6 +7,7 @@
 #include <patches/aspect_ratio_patches.h>
 #include <patches/MainMenuTask_patches.h>
 #include <user/config.h>
+#include <xr/xr.h>
 #include <app.h>
 
 static class MainMenuCameraUpdateEvent : public ContextHookEvent<Sonicteam::MainMenuTask>
@@ -29,12 +30,37 @@ void CameraPatches::Init()
     MainMenuTaskPatches::s_events.push_back(&g_mainMenuCameraUpdateEvent);
 }
 
+// VR: the camera's culling frustum is being built (sub_82590938), rather than
+// its projection (sub_82590A28); both pass their field of view through
+// CameraImp_SetFOV.
+static thread_local bool g_buildingCullingFrustum;
+
 void CameraImp_SetFOV(PPCRegister& f1)
 {
+    // VR: the headset sees more than the game's field of view, so the game
+    // culls with a wider one ([VR] VRCullingFieldOfView). The projection keeps
+    // the game's: each eye's replaces it in the renderer.
+    if (g_buildingCullingFrustum && VR::IsActive())
+    {
+        double fov = std::clamp(double(Config::VRCullingFieldOfView.Value), 1.0, 170.0) * (3.14159265358979 / 180.0);
+        f1.f64 = std::max(f1.f64, fov);
+        return;
+    }
+
     if (g_aspectRatio >= WIDE_ASPECT_RATIO)
         return;
 
     f1.f64 = 2.0 * atan(tan(0.5 * f1.f64) / g_aspectRatio * WIDE_ASPECT_RATIO);
+}
+
+// Sonicteam::SoX::Scenery::CameraImp: builds the culling frustum from the lens
+// (sub_825A07C0; the field of view is set at 0x82590980).
+PPC_FUNC_IMPL(__imp__sub_82590938);
+PPC_FUNC(sub_82590938)
+{
+    g_buildingCullingFrustum = true;
+    __imp__sub_82590938(ctx, base);
+    g_buildingCullingFrustum = false;
 }
 
 void SonicCamera_InvertAzDrive(PPCRegister& f12)

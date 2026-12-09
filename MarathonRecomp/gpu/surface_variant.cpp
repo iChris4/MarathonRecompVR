@@ -113,6 +113,44 @@ SurfaceVariant* AcquireSurfaceVariant(uint32_t base, uint32_t width, uint32_t he
     return variant.get();
 }
 
+void SnapshotSurfaceVariantClears(std::vector<SurfaceVariantClearState>& states)
+{
+    std::lock_guard lock(g_surfaceVariantMutex);
+
+    states.clear();
+
+    for (auto& variant : g_surfaceVariants)
+    {
+        auto& state = states.emplace_back();
+        state.variant = variant.get();
+        state.flags = variant->deferredClearFlags;
+        memcpy(state.color, variant->deferredClearColor, sizeof(state.color));
+        state.z = variant->deferredClearZ;
+        state.stencil = variant->deferredClearStencil;
+    }
+}
+
+void RestoreSurfaceVariantClears(const std::vector<SurfaceVariantClearState>& states)
+{
+    std::lock_guard lock(g_surfaceVariantMutex);
+
+    for (auto& variant : g_surfaceVariants)
+    {
+        auto it = std::find_if(states.begin(), states.end(), [&](const auto& state) { return state.variant == variant.get(); });
+
+        if (it == states.end())
+        {
+            variant->deferredClearFlags = 0;
+            continue;
+        }
+
+        variant->deferredClearFlags = it->flags;
+        memcpy(variant->deferredClearColor, it->color, sizeof(it->color));
+        variant->deferredClearZ = it->z;
+        variant->deferredClearStencil = it->stencil;
+    }
+}
+
 void PropagateDeferredClear(GuestSurface* renderTarget, GuestSurface* depthStencil, const RenderCommands::Clear& args)
 {
     std::lock_guard lock(g_surfaceVariantMutex);

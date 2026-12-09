@@ -34,3 +34,19 @@ SurfaceVariant* AcquireSurfaceVariant(uint32_t base, uint32_t width, uint32_t he
 bool ReleaseSurfaceVariant(SurfaceVariant* variant);
 void PurgeSurfaceVariantFramebuffers();
 void PropagateDeferredClear(GuestSurface* renderTarget, GuestSurface* depthStencil, const RenderCommands::Clear& args);
+
+// VR: the variants' deferred clears as the frame began, so that it can be drawn
+// again for the right eye from the same state (video.cpp).
+struct SurfaceVariantClearState
+{
+    const SurfaceVariant* variant;
+    uint32_t flags;
+    float color[4];
+    float z;
+    uint32_t stencil;
+};
+
+void SnapshotSurfaceVariantClears(std::vector<SurfaceVariantClearState>& states);
+
+// Variants created since the snapshot get no deferred clear.
+void RestoreSurfaceVariantClears(const std::vector<SurfaceVariantClearState>& states);

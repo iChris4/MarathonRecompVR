@@ -5,6 +5,7 @@
 #include <kernel/memory.h>
 #include <os/logger.h>
 #include <user/config.h>
+#include <xr/xr.h>
 #include <app.h>
 
 const char* g_pBlockName{};
@@ -196,7 +197,8 @@ void FurtherObjectShadows(PPCRegister& scope)
 
 bool DisableRadialBlur()
 {
-    return Config::RadialBlur == ERadialBlur::Off;
+    // VR: a blur around the screen's centre does not belong in the eyes.
+    return Config::RadialBlur == ERadialBlur::Off || VR::IsActive();
 }
 
 bool DisableKingdomValleyMist()

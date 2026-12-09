@@ -210,6 +210,8 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   | `VRRenderScale` | Scale of the runtime's recommended eye size; applies after a restart |
   | `VRScreenDistance` | Distance of the floating screen, in metres |
   | `VRScreenWidth` | Width of the floating screen, in metres; it is 16:9 |
+  | `VRWorldScale` | Game units per metre of head motion and eye distance, 100 by default (the game's units are centimetres). A larger value makes the world look smaller |
+  | `VRCullingFieldOfView` | The vertical field of view, in degrees, that the game culls with in VR. Default 110; the game's own is 45 |
 
 - Hidden keys, which `config.toml` only keeps if they are added by hand:
 
@@ -217,6 +219,7 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   |---|---|
   | `VRDiagnostics` | Logs the camera markers and passes every 5 s, and writes `vr_shader_constants.txt` (every shader's constant table) to the user folder |
   | `VRDebugEyeOffset` | Desktop stereo test, flat only: the world's main cameras swing sideways by this many game units, with a 4 s period, through the per-eye patch |
+  | `VRDebugReplay` | Desktop replay test, flat only: each frame is drawn a second time over itself from its recording, as for the right eye. The picture should look unchanged |
 
 - Without a runtime or headset, the game falls back to flat and logs why.
 
@@ -253,10 +256,10 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 |---|---|
 | `CreateHostDevice` | Calls `VR::Init` before creating the device and uses the runtime's adapter. Does not redirect Intel or Wine to Vulkan. Calls `VR::CreateSession` on the direct queue. Creates the output pipeline (`xr_output_ps`, into `VR::GetImageFormat()`) and the mirror pipeline (`xr_blit_ps`). |
 | `CheckSwapChain` | Turns window vsync off; the window size never triggers a resize. |
-| `BeginCommandList` | Creates the intermediary even while the window is minimised. Creates `g_vrOutputTexture` at the eye image size. |
+| `BeginCommandList` | Creates the intermediary even while the window is minimised. Creates `g_vrOutputTexture` at the eye image size. Its `ProcRenderCommand` starts recording the frame and snapshots the render state (see "Stereo"). |
 | `WaitOnSwapChain` | Calls `VR::BeginFrame`. |
 | `Present` | Calls `VR::BeginFrame` and `AcquireImages` before `ExecuteCommandList`, then `VR::EndFrame`. Skips the swapchain wait. The FPS limiter runs only when the headset did not pace the frame. |
-| `ProcRenderCommand(ExecuteCommandList)` | `ExecuteVROutput` → `OutputVRImage` (gamma, stretch, copy into the headset image) → `MirrorVROutput` (window). |
+| `ProcRenderCommand(ExecuteCommandList)` | `ExecuteVROutput`. For a flat frame: `OutputVRImage` (gamma, stretch, copy into the screen image) → `MirrorVROutput` (window). For a stereo frame: the left eye's `OutputVRImage` and the mirror, then the right eye's replay and its `OutputVRImage` (see "Stereo"). |
 | `ComputeViewportDimensions` | Makes the game's screen 16:9, with the pixel count of one eye image. |
 
 ### Camera markers and diagnostics: `gpu/video_vr.cpp`
@@ -267,11 +270,39 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 - **Surfaces:** `resources.cpp` copies `g_surfaceCreationName` into `GuestBaseTexture::vrName`; the back buffer is named `backbuffer`.
 - **Draws:** each draw calls `PrepareVRDraw` → `VROnDraw` while VR is active or a diagnostic key is set. A draw it patches uploads a patched copy of the vertex constants (`VRPatchVertexConstants`), and the next draw re-uploads its own.
 - **Which camera a draw uses:** the one the render state holds, which is the last one applied, together with the camera type of the world pass it was applied in. Particles (`pe.fxo`, `AcrobataPrimitive.fxo`) are drawn into `framebuffer0` between world passes without applying a camera, through the last Main or MainXp.
-- **The patch:** C = P⁻¹·E·P, with P the held camera's projection in row-vector form. Registers are rewritten as R'_k = Σ_i C[i][k]·R_i for `g_MatWVP`, `g_MatP` and `g_MatVP`. It applies to perspective, non-2D draws through a `main*` camera type. Phase 3 uses it only for `VRDebugEyeOffset`.
+- **The patch:** C = P⁻¹·E·P', with P the held camera's projection in row-vector form. Registers are rewritten as R'_k = Σ_i C[i][k]·R_i for `g_MatWVP`, `g_MatP` and `g_MatVP`. It applies to perspective, non-2D draws through a `main*` camera type.
+  - In stereo, E is the eye's transform from the camera's view space (`XrMatrixEyeFromView`, scaled by `VRWorldScale`). P' is P with the eye's frustum (`XrProjectionFrustumTerms`) in [0][0], [1][1], [2][0] and [2][1], keeping the game's depth terms.
+  - For `VRDebugEyeOffset`, E is a sideways translation and P' = P.
+  - C is cached per camera applied, eye and offset.
 - **Logs (`VRDiagnostics`):**
   - every 5 s: draws, perspective draws and those outside the world passes (by shader, camera and target), the marker's P and V compared with c84 and c76, the cameras applied, and the player in the main camera's view;
   - each new frame structure, at most one every 5 s: the passes in order, with camera type, target, draw counts and checks.
 - `patches/debug_patches.cpp` (`Player::Object::Update`) feeds the player's position to the logs.
+
+### Stereo: frame replay (`video.cpp`, `video_vr.cpp`)
+- **Recording:** while VR is active, the render thread records each frame's commands before running them (`RecordVRCommand`). Running them draws the left eye.
+  - Not recorded: `DestructResource`, `AddPipeline`, `BeginCommandList` and `ExecuteCommandList`.
+  - `UnlockTextureRect` is replaced by `VRReplayUpload`, recorded as it runs: the same copy from the same upload memory.
+  - Guest data pointers in the commands (constants, `DrawPrimitiveUP` vertices) stay valid until `Present` resets the intermediary allocator, after the frame has run.
+- **Snapshot** at the end of `ProcRenderCommand(BeginCommandList)`: the render state (`VRFrameStartState`) and the surface variants' deferred clears (`SnapshotSurfaceVariantClears`).
+- **Replay**, in `ExecuteVROutput`, when the left eye patched draws with the headset's views (`VRIsStereoFrame`) and both eye images were acquired:
+  1. The left eye goes to its image and the window mirror.
+  2. `RestoreVRFrameStart` puts the state back, sets every state dirty, and rebinds the pipeline layout and descriptor sets 0–4.
+  3. `ReplayVRCommands` runs the recording, with `VRBeginReplay`/`VREndReplay` around it (eye 1; no statistics).
+  4. The right eye goes to its image. The frame is submitted as a projection layer with the views it was drawn with.
+- **Views:** latched at the frame's first patchable draw (`LatchVRViews`), and kept for both eyes and for the submission.
+- **Flat frames** go to the floating screen: frames with no patched draw (menus, movies, loading), frames without views, and split screen.
+- **Split screen:** a frame that applies two different main camera objects in `main` world passes stops patching and is drawn flat. So are the next 60 frames after the last one that does. Both changes are logged.
+- **Culling:** `sub_82590938` (`CameraImp`'s culling frustum) is wrapped to set a flag. In VR, `CameraImp_SetFOV` then raises the culling field of view to `VRCullingFieldOfView`; the projection keeps the game's 45°.
+- **Radial blur** is off in VR (`DisableRadialBlur`).
+- **Known for later:**
+  - The HUD, ImGui and fades fill each eye's whole view, head-locked (Phase 5).
+  - Effects that read the previous frame (luminance adaptation) see the other eye's result.
+  - Reflections are drawn from the game camera.
+  - The shadow passes are drawn again for the right eye.
+  - A dynamic vertex buffer rewritten within a frame would show its last contents in the right eye.
+  - `BurnoutBlurFilter`, `MotionBlurFilter` and `DepthOfFieldFilter` stay on.
+- **Desktop check:** `VRDebugReplay` exercises restore and replay without a headset.
 
 ### Test setup
 - **Headsets:**
@@ -295,8 +326,11 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 - The particles are the only perspective draws outside world passes. They are patched through the held camera.
 - A few hundred perspective draws in some 5 s periods were not patched (camera type not `main*`, or 2D): still to identify.
 
+**Phase 4** is committed and confirmed in the headset: stereo with head tracking, by frame replay.
+- It builds with the option on and off.
+- With `VRDebugReplay`, the title screen drawn twice per frame looks unchanged and holds 60 fps.
+
 Next phases:
-- **Phase 4:** stereo by frame replay.
 - **Phase 5:** HUD panel and UI.
 - **Phase 6:** comfort settings and the options tab.
 - **Phase 7:** Vulkan.

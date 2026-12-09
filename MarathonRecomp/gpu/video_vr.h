@@ -2,8 +2,15 @@
 
 #include "video.h"
 
+#include <xr/xr.h>
+
 // VR support in the renderer: which camera each of the game's draws is made
 // with, and the per-eye camera patch.
+//
+// Stereo: video.cpp records each frame's commands as the render thread runs
+// them, which draws the left eye, then runs them again for the right eye from
+// the state the frame began in. The draws through the game's main cameras get
+// the eye's view and field of view (VROnDraw, VRPatchVertexConstants).
 //
 // The game marks its camera passes in the render queue (video_vr.cpp hooks the
 // world's draw job and the camera's apply function, on the guest thread that
@@ -25,8 +32,19 @@ void VRTagResource(GuestBaseTexture* texture, const char* name);
 void VRNotePlayerPosition(float x, float y, float z);
 
 // Render thread: frame boundaries (BeginCommandList, ExecuteCommandList).
-void VRBeginRenderFrame();
+// stereo: the frame is recorded to be drawn again for the right eye, so it is
+// drawn for the left eye (unless split screen holds it flat).
+void VRBeginRenderFrame(bool stereo);
 void VREndRenderFrame();
+
+// Render thread, at the frame's end: the frame was drawn for the left eye
+// (some draws were patched with the headset's views), so the right eye's
+// replay follows. views: the poses the eyes are drawn with.
+bool VRIsStereoFrame(VRViews& views);
+
+// Render thread: around the right eye's replay of the frame.
+void VRBeginReplay();
+void VREndReplay();
 
 // Render thread: the markers (RenderCommands::VRSetCamera, VRBeginPass, VREndPass).
 void VRProcSetCamera(uint32_t slot);

@@ -199,6 +199,17 @@ namespace RenderCommands
     };
 
     struct VREndPass {};
+
+    // VR: a texture upload of the frame (UnlockTextureRect) made again for the
+    // right eye, from the upload memory the texture was first copied from
+    // (video.cpp records it; the texture's own memory may have changed since).
+    struct VRReplayUpload
+    {
+        GuestTexture* texture;
+        const RenderBuffer* buffer;
+        uint64_t offset;
+        uint32_t pitch;
+    };
 }
 
 using RenderCommand = std::variant<
@@ -234,6 +245,7 @@ using RenderCommand = std::variant<
     RenderCommands::SetClipPlane,
     RenderCommands::VRSetCamera,
     RenderCommands::VRBeginPass,
-    RenderCommands::VREndPass>;
+    RenderCommands::VREndPass,
+    RenderCommands::VRReplayUpload>;
 
 extern moodycamel::BlockingConcurrentQueue<RenderCommand> g_renderQueue;
