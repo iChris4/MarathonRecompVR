@@ -115,11 +115,17 @@ CONFIG_DEFINE("VR", float, VRScreenWidth, 3.0f, false);
 CONFIG_DEFINE("VR", float, VRWorldScale, 100.0f, false);
 CONFIG_DEFINE("VR", float, VRCullingFieldOfView, 110.0f, false);
 
+// The HUD panel in frames drawn per eye: its distance in front of the game
+// camera and its width, in metres (its height follows the game's screen).
+CONFIG_DEFINE("VR", float, VRHudDistance, 1.5f, false);
+CONFIG_DEFINE("VR", float, VRHudWidth, 1.4f, false);
+
 // VR diagnostics, only written to config.toml by hand: the camera and pass
 // logs and vr_shader_constants.txt; the desktop stereo test, swinging the
 // world's cameras sideways by this many game units (flat only); the desktop
 // replay test, drawing each frame a second time over itself from its
-// recording, as for the right eye (flat only).
+// recording, as for the right eye, with its HUD drawn apart and laid back
+// over it, as for the HUD panel (flat only).
 CONFIG_DEFINE_HIDDEN("VR", bool, VRDiagnostics, false, false);
 CONFIG_DEFINE_HIDDEN("VR", float, VRDebugEyeOffset, 0.0f, false);
 CONFIG_DEFINE_HIDDEN("VR", bool, VRDebugReplay, false, false);

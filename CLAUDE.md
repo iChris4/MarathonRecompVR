@@ -212,14 +212,16 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   | `VRScreenWidth` | Width of the floating screen, in metres; it is 16:9 |
   | `VRWorldScale` | Game units per metre of head motion and eye distance, 100 by default (the game's units are centimetres). A larger value makes the world look smaller |
   | `VRCullingFieldOfView` | The vertical field of view, in degrees, that the game culls with in VR. Default 110; the game's own is 45 |
+  | `VRHudDistance` | Distance of the HUD panel in front of the game camera, in metres. Default 1.5 |
+  | `VRHudWidth` | Width of the HUD panel, in metres. Default 1.4; its height follows the game's 16:9 screen |
 
 - Hidden keys, which `config.toml` only keeps if they are added by hand:
 
   | Key | Meaning |
   |---|---|
-  | `VRDiagnostics` | Logs the camera markers and passes every 5 s, and writes `vr_shader_constants.txt` (every shader's constant table) to the user folder |
+  | `VRDiagnostics` | Logs the camera markers and passes every 5 s. Writes `vr_shader_constants.txt` (every shader's constant table) to the user folder, and the whole log to `vr_log.txt` there (`os::logger::OpenFile`, flushed per line), to read after a headset session |
   | `VRDebugEyeOffset` | Desktop stereo test, flat only: the world's main cameras swing sideways by this many game units, with a 4 s period, through the per-eye patch |
-  | `VRDebugReplay` | Desktop replay test, flat only: each frame is drawn a second time over itself from its recording, as for the right eye. The picture should look unchanged |
+  | `VRDebugReplay` | Desktop replay test, flat only: each frame is drawn a second time over itself from its recording, as for the right eye. In frames with a world, the HUD is drawn apart as for the HUD panel and laid back over the picture (`CompositeVRHud`). The picture should look unchanged |
 
 - Without a runtime or headset, the game falls back to flat and logs why.
 
@@ -259,24 +261,32 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 | `BeginCommandList` | Creates the intermediary even while the window is minimised. Creates `g_vrOutputTexture` at the eye image size. Its `ProcRenderCommand` starts recording the frame and snapshots the render state (see "Stereo"). |
 | `WaitOnSwapChain` | Calls `VR::BeginFrame`. |
 | `Present` | Calls `VR::BeginFrame` and `AcquireImages` before `ExecuteCommandList`, then `VR::EndFrame`. Skips the swapchain wait. The FPS limiter runs only when the headset did not pace the frame. |
-| `ProcRenderCommand(ExecuteCommandList)` | `ExecuteVROutput`. For a flat frame: `OutputVRImage` (gamma, stretch, copy into the screen image) → `MirrorVROutput` (window). For a stereo frame: the left eye's `OutputVRImage` and the mirror, then the right eye's replay and its `OutputVRImage` (see "Stereo"). |
+| `ProcRenderCommand(ExecuteCommandList)` | `ExecuteVROutput`. For a flat frame: `CompositeVRHud` if the HUD was drawn apart, then `OutputVRImage` (gamma, stretch, copy into the screen image) → `MirrorVROutput` (window). For a stereo frame: the left eye's `OutputVRImage` and the mirror, then the right eye's replay and its `OutputVRImage` (see "Stereo"), then the HUD panel's `OutputVRImage` into the screen image (see "HUD panel"). |
 | `ComputeViewportDimensions` | Makes the game's screen 16:9, with the pixel count of one eye image. |
 
 ### Camera markers and diagnostics: `gpu/video_vr.cpp`
 - **Markers** are hooks on the guest thread that renders, enqueued next to the draws:
   - `sub_82668928`, the world's draw job for one camera type (RenderWorld), is wrapped in `RenderCommands::VRBeginPass{cameraIndex, modeFlags, passFlags}` and `VREndPass`.
   - `sub_82590740`, `CameraImp`'s apply, copies the camera (view, projection, lens, clip plane) into a 1024-entry ring and enqueues `VRSetCamera{slot}`.
-- **Shaders:** `CreateShader` in `guest_shader.cpp` parses each shader's constant table once into `GuestShader::vr` (`VRShaderInfo`, in `video.h`): the camera registers, and whether it belongs to the 2D set.
+- **Shaders:** `CreateShader` in `guest_shader.cpp` parses each shader's constant table once into `GuestShader::vr` (`VRShaderInfo`, in `video.h`): the camera registers, whether it declares a sampler, whether it belongs to the 2D set, and the vertex shaders that place quads on the screen around a projected point (`lensflare`, `balloonicon`, `csd3D`).
 - **Surfaces:** `resources.cpp` copies `g_surfaceCreationName` into `GuestBaseTexture::vrName`; the back buffer is named `backbuffer`.
 - **Draws:** each draw calls `PrepareVRDraw` → `VROnDraw` while VR is active or a diagnostic key is set. A draw it patches uploads a patched copy of the vertex constants (`VRPatchVertexConstants`), and the next draw re-uploads its own.
 - **Which camera a draw uses:** the one the render state holds, which is the last one applied, together with the camera type of the world pass it was applied in. Particles (`pe.fxo`, `AcrobataPrimitive.fxo`) are drawn into `framebuffer0` between world passes without applying a camera, through the last Main or MainXp.
-- **The patch:** C = P⁻¹·E·P', with P the held camera's projection in row-vector form. Registers are rewritten as R'_k = Σ_i C[i][k]·R_i for `g_MatWVP`, `g_MatP` and `g_MatVP`. It applies to perspective, non-2D draws through a `main*` camera type.
+- **The patch:** C = P⁻¹·E·P', with P the held camera's projection in row-vector form. Registers are rewritten as R'_k = Σ_i C[i][k]·R_i for `g_MatWVP`, `g_MatP` and `g_MatVP`. It applies to perspective, non-2D draws through a `main*` camera type or a reflection camera.
   - In stereo, E is the eye's transform from the camera's view space (`XrMatrixEyeFromView`, scaled by `VRWorldScale`). P' is P with the eye's frustum (`XrProjectionFrustumTerms`) in [0][0], [1][1], [2][0] and [2][1], keeping the game's depth terms.
   - For `VRDebugEyeOffset`, E is a sideways translation and P' = P.
-  - C is cached per camera applied, eye and offset.
+  - **Reflection cameras** (`reflection0`, `reflectionsky`): C_r = S⁻¹·C·S, with S = P⁻¹·G·P and G the flip of the view's x axis (see "Reflections" in the engine notes). Each eye's reflection is the eye's camera mirrored.
+  - **2D-set draws:** a draw counts as 2D by its vertex shader, or by its pixel shader when the vertex shader does not project through the camera. So `csd3D` draws (a `csd` pixel shader) are world draws.
+  - **The clip plane** (shared constants, clip space) of a patched draw is uploaded as C⁻¹·q on a copy (`VRPatchClipPlane`), when enabled.
+  - **Quads placed on the screen around a projected point** (`lensflare`, `balloonicon`, `csd3D`; see the engine notes): the patch moves the point. In stereo, their `DrawPrimitiveUP` vertices are also mapped on their upload copy (`TransformVRVertices`), so that their offsets from the point turn with the eye's roll and keep the size the game's field of view gives them: A = diag(P'00, P'11)·Rot(roll)·diag(1/P00, 1/P11) on the offset in normalised device coordinates (`SetVRVertexTransform`).
+  - **The sun's glow** (and the visibility test's quad) is shaped as the sky around the sun looks from the eye instead (`SetVRSunVertexTransform`): the game's offset (x, y·W/H) is the direction s + x/P00·u + y·(W/H)/P11·v, with s the sun's direction, v the camera's up and u its right in the plane facing s, which the eye's projection maps projectively. The vertices get the linear part of that map at the sun: the shader draws with w = 1, so the texture is spread flat on the screen, and as a true trapezoid the glow's texture centre (on the quad's diagonal) left the sun towards the edges of the view, uncovering the test's black quad. A screen-sized quad, as the game draws it, shrank and squashed towards the edges of the headset's wide view.
+  - **Lens flare:** its elements other than the glow at the sun (the third texture coordinate, at +0x24, is not 1) are skipped in stereo and with `VRDebugEyeOffset`: they are a camera's. Its draws are patched at infinity, E keeping only the eye's rotation: the glow places the sun 10 m away and the visibility test 1 km, and with the eye's translation the glow slid off the test's quad, which is drawn black. They are also skipped while the sun is outside the eye's view (its clip position through C, `IsVRSunInEyeView`), as the game loses them off its screen (the test's quad finds no pixel there): the game decides by its camera, and the shader divides by w itself, so with the sun behind the eye the glow was drawn mirrored, and with the sun square to the eye's direction the glow and the test's black quad grew over the whole view.
+  - **The sky** (`mainsky`, `reflectionsky`) is patched at infinity too: the sky shaders centre the dome on the camera (`g_LightMisc(1)`), and with the head's translation its sun slid off the glow.
+  - C is cached per camera applied, eye, offset and whether at infinity.
 - **Logs (`VRDiagnostics`):**
   - every 5 s: draws, perspective draws and those outside the world passes (by shader, camera and target), the marker's P and V compared with c84 and c76, the cameras applied, and the player in the main camera's view;
-  - each new frame structure, at most one every 5 s: the passes in order, with camera type, target, draw counts and checks.
+  - each new frame structure, at most one every 5 s: the passes in order, with camera type, target, draw counts and checks;
+  - every 5 s: the named render targets the draws through a camera read (by shaders, camera type and target), a sample of the lens flare and balloon icon draws (vertices and matrices), and the first reflection camera against the last main camera.
 - `patches/debug_patches.cpp` (`Player::Object::Update`) feeds the player's position to the logs.
 
 ### Stereo: frame replay (`video.cpp`, `video_vr.cpp`)
@@ -296,13 +306,23 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 - **Culling:** `sub_82590938` (`CameraImp`'s culling frustum) is wrapped to set a flag. In VR, `CameraImp_SetFOV` then raises the culling field of view to `VRCullingFieldOfView`; the projection keeps the game's 45°.
 - **Radial blur** is off in VR (`DisableRadialBlur`).
 - **Known for later:**
-  - The HUD, ImGui and fades fill each eye's whole view, head-locked (Phase 5).
   - Effects that read the previous frame (luminance adaptation) see the other eye's result.
-  - Reflections are drawn from the game camera.
   - The shadow passes are drawn again for the right eye.
   - A dynamic vertex buffer rewritten within a frame would show its last contents in the right eye.
   - `BurnoutBlurFilter`, `MotionBlurFilter` and `DepthOfFieldFilter` stay on.
 - **Desktop check:** `VRDebugReplay` exercises restore and replay without a headset.
+
+### HUD panel (`video.cpp`, `video_vr.cpp`, `xr.cpp`)
+- **What goes on it:** in a frame that may be replayed (`VRBeginRenderFrame(stereo, hudPanel)`), once the eye's pass has drawn the world (`g_vrEyeWorldDraws`, perspective draws through a `main*` camera), `VROnDraw` routes each draw into the back buffer (`VRDrawRoute`):
+  - `Hud`: the 2D shader set (`csd`, `csdBG`, `font`, `gindows`, and `MaskCopyFilter` for the radar map), drawn into `g_vrHudSurface` instead, in the left eye's pass only; `Skip` in the replay.
+  - `DrawAndHud`: a fade (one untextured quad, 12-byte CSD `DrawNoTex` vertices or a pixel shader without samplers, covering the whole back buffer) or any other non-world draw into the back buffer after the HUD. It is drawn as made, in each eye, and in the left eye's pass its destination blend factor is also applied to the HUD texture (`BeginVRHudDraw(true)`), so a fade fades the HUD drawn before it.
+  - 2D drawn before the world, and world draws, stay in the eyes. The balloon icons (`balloonicon.fxo`) and the enemies' gauges (`csd3D.fxo`) are drawn under `mainafterpp` into `framebuffer0`, before the HUD.
+  - ImGui (`VROnImGui`) goes into the HUD texture the same way, with `g_imHudAdditivePipeline` for additive drawing.
+- **The HUD texture** (`g_vrHudSurface`, `vrhud`) is a host `GuestSurface` with the back buffer's size and format, made in VR and for `VRDebugReplay` (`UpdateVRHudSurface`). It is cleared to 0 at the frame's first HUD draw (`ClearVRHud`) and holds colours premultiplied by their coverage: `BeginVRHudDraw` keeps the game's colour blend, sets the alpha blend to (ONE, the colour's destination factor), or (ZERO, ONE) for additive draws, and forces alpha writes. `EndVRHudDraw` restores the render target and blend.
+- **Output:** in an immersive frame, `OutputVRImage(screen, true)` stretches it into the screen swapchain's image through `xr_hud_ps` (gamma like the eyes, then premultiplied again in linear light, since the image is read as sRGB). `VRFrameResult::hud` makes `VR::EndFrame` add a quad layer over the projection layer (`XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`), at `VRHudDistance` in front of the recentred head position and heading (the game camera), `VRHudWidth` wide. `[VR] HUD panel shown/hidden` is logged on change.
+- **Flat frames** that drew their HUD apart (no views, or the eye images missing) lay it back over the back buffer first (`CompositeVRHud`, `copy_color_ps` with a premultiplied blend).
+- **Logs (`VRDiagnostics`):** every 5 s, frames with a HUD, draws on the panel, ImGui frames, fades, other draws covering the panel (by shader) and 2D left in the eyes; the largest untextured 2D draw with its bounds and `g_RTDimensions`, to check the fade test. The frame structure counts HUD and covering draws per pass.
+- **In Soleanna** (desktop test): 16–23 HUD draws a frame into `backbuffer` after `mainafterpp`; no fades, no other draws after the HUD; 60 fps with replay.
 
 ### Test setup
 - **Headsets:**
@@ -330,8 +350,21 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 - It builds with the option on and off.
 - With `VRDebugReplay`, the title screen drawn twice per frame looks unchanged and holds 60 fps.
 
+**Phase 5, first part** (the HUD panel: CSD HUD, fades and ImGui) is committed and confirmed in the headset.
+- It builds with the option on and off.
+- With `VRDebugReplay` in Soleanna, the HUD, the pause menu and the options menu drawn apart and laid back look unchanged, at 60 fps.
+- In the headset: the HUD, the pause and options menus, hints, subtitles and the results screen are on the panel, sharp, at a comfortable distance and size.
+
+**Phase 5, second part** (what the headset test found still following the head) is committed and confirmed in the headset:
+- the enemies' gauges (`csd3D.fxo`, which counted as 2D and was not patched) and the balloon icons over people's heads (`balloonicon.fxo`: placed right, but upright on the screen) stay put;
+- the water's reflections (the reflection passes, drawn from the game camera) are each eye's;
+- the radar map is on the panel (`MaskCopyFilter`);
+- the sky is at infinity; the sun's glow stays centred on the sun, keeps its angle and faces the player, without the visibility test's black quad, and is hidden while the sun is outside the eye's view;
+- it builds with the option on and off, and the flat title screen is unchanged.
+
+Still to do in Phase 5: movies and cutscenes on the floating screen (`VRCutsceneScreen`), and the other per-eye effects (bloom and luminance history, `RenderAction::Capture`, `MefiressSpecific`'s `c_mTexViewProj`, `pe.fxo`'s `c_UserView`).
+
 Next phases:
-- **Phase 5:** HUD panel and UI.
 - **Phase 6:** comfort settings and the options tab.
 - **Phase 7:** Vulkan.
 
@@ -365,7 +398,17 @@ The register table comes from an offline read of the shader archives; the rest f
 - Matrices are stored by column: register k is clip component k.
 - Pixel shaders have no camera matrices.
 - **Camera passes** are named after their camera: `main*` (world), `light*` (shadows), `reflection*`, `rader*` (radar map) and `user*`.
-- **HUD and 2D shaders** are identified by filename: `csd*`, `font`, `gindows`.
+- **HUD and 2D shaders** are identified by filename: `csd`, `csdBG`, `font`, `gindows`, and `MaskCopyFilter` (`HUDPopupScreen`'s picture through its mask: the radar map, drawn into the `radermap` texture by the orthographic `radermap` passes).
+- **Reading a shader:** `tools/XenosRecomp`'s single-file mode translates one shader to HLSL: `XenosRecomp <shader> <out.hlsl> tools/XenosRecomp/XenosRecomp/shader_common.h`. The `.fxo` files in `out/build/<preset>/MarathonRecompLib/shader/xenon/shader/` hold several shaders each: split them at each container (the big-endian flags word & 0xFFFFFF00 == 0x102A1100; its size is the sum of the words at +4 and +8).
+
+**Quads placed on the screen around a projected point.** Their vertex shaders project one point and offset the vertices from it in normalised device coordinates, with w = 1:
+- `balloonicon.fxo` (`CObjBalloonIconDrawable`, the icons over people's heads): the point is W's origin through `g_MatWVP`; the offset is (15·x, 30·y) / clamp(w, 200, 2000).
+- `csd3D.fxo` (CSD scenes in the world: `enemy_powergage`, flagged `CSD_3D`): the point is W's origin; the offset is (2x/W − 1, 1 − 2y/H)·500/w, with x and y the CSD's pixels and W and H from `g_RTDimensions`.
+- `lensflare.fxo`: the sun's direction is `g_MatW`'s translation, through `g_MatV`'s rotation and `g_MatP`. Each element is a `DrawPrimitiveUP` of 6 vertices (`SoX::Graphics::Vertex`, 0x3C bytes), at k·(the sun's point) + (x, y·W/H), k being the third texture coordinate (+0x24: 1 for the glow, then 0.9, 0.8, 0.6, 0.4, −0.4 and −0.6). The sun is placed at 1000 units in its direction for the elements (vertex shader 0), 100000 for the visibility test (vertex shader 1). `mainxp` draws the test: a quad of ±0.0156 under a conditional survey (`conditional_survey_ps`, which writes (0, 0, 0, 0)); `mainglare` draws the 7 elements under conditional rendering.
+
+**Reflections** (`render_reflection.lua`): stages with `ReflectionAreas` (an `rfzone` file) draw a `reflection0` pass (camera Reflection0) and a `reflectionsky` pass (ReflectionSky) into the `reflection0` texture, A8R8G8B8 at the back buffer's size, while the camera is in one of the areas. The water shaders (`Aqua00`, `Water03`, `TpjWater00`…) read it as `g_smpDynamicEnvMap` (s10) at their pixel's screen position, flipped in x, plus the normal: u = (1 − x)/2 − n.x/4, v = (1 − y)/2 + n.y/4 in NDC.
+- The reflection camera's projection is the main camera's. Its clip plane is on and given in clip space: `CameraImp`'s apply copies +0x1F0 to the device (+176), which passes it to `SetClipPlane` unchanged.
+- Its view determinant is +1: it is the main camera mirrored through the water and turned upright. Measured in Kingdom Valley, V⁻¹·Vr = (−1, 0, 0) on x and a reflection in y and z by the camera's pitch, so Vr = R·V·G, G the flip of x.
 
 **Cameras** (`Sonicteam::SoX::Scenery::CameraImp`, vtable 0x82046774):
 - The fields are the name at +0x04 (always "Unknown" so far), FOV +0x20, aspect width and height +0x24/+0x28, near +0x2C, far +0x30, view +0x50, projection +0x90, projection kind +0x128 (0 perspective, 1 orthographic), clip-plane flag +0x1E0 bit 0 and the plane +0x1F0.

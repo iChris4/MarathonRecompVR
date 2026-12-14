@@ -237,6 +237,10 @@ int main(int argc, char *argv[])
 
     VR::s_requested = enableVR || Config::VREnabled;
 
+    // The VR logs are read after a headset session, when the console is gone.
+    if (Config::VRDiagnostics)
+        os::logger::OpenFile(GetUserPath() / "vr_log.txt");
+
     if (forceInstallationCheck)
     {
         // Create the console to show progress to the user, otherwise it will seem as if the game didn't boot at all.

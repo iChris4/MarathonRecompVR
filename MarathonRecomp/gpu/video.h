@@ -390,8 +390,18 @@ struct VRShaderInfo
 {
     bool parsed = false;
 
-    // The 2D/HUD shader set (csd, csdBG, font, gindows), by file name.
+    // The 2D/HUD shader set (csd, csdBG, font, gindows, MaskCopyFilter), by file name.
     bool twoD = false;
+
+    // The constant table declares a sampler (the shader reads a texture).
+    bool sampled = false;
+
+    // Vertex shaders that place quads on the screen around a point the camera
+    // projects (lensflare: the sun; balloonicon: the icons over people's
+    // heads; csd3D: CSD scenes in the world, such as the enemies' gauges).
+    bool lensFlare = false;
+    bool balloonIcon = false;
+    bool csd3D = false;
 
     int16_t matW = -1;
     int16_t matWV = -1;

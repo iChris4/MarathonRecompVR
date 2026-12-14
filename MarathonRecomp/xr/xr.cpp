@@ -57,6 +57,10 @@ struct RetainedLayer
     VRFrameMode mode = VRFrameMode::None;
     XrCompositionLayerProjectionView views[2]{};
     XrCompositionLayerQuad quad{ XR_TYPE_COMPOSITION_LAYER_QUAD };
+
+    // Immersive frames: the HUD panel over the eyes (the screen's image).
+    bool hud = false;
+    XrCompositionLayerQuad hudQuad{ XR_TYPE_COMPOSITION_LAYER_QUAD };
 };
 
 static RetainedLayer g_retainedLayer;
@@ -752,7 +756,7 @@ void VR::AcquireImages(VRImages& images)
 static XrResult EndPacedFrame(XrSession session, const XrFrameState& state, const RetainedLayer& layer)
 {
     XrCompositionLayerProjection projection{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
-    const XrCompositionLayerBaseHeader* layers[1]{};
+    const XrCompositionLayerBaseHeader* layers[2]{};
     uint32_t layerCount = 0;
 
     if (state.shouldRender == XR_TRUE && layer.mode == VRFrameMode::Immersive)
@@ -761,6 +765,9 @@ static XrResult EndPacedFrame(XrSession session, const XrFrameState& state, cons
         projection.viewCount = 2;
         projection.views = layer.views;
         layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+
+        if (layer.hud)
+            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer.hudQuad);
     }
     else if (state.shouldRender == XR_TRUE && layer.mode == VRFrameMode::Flat)
     {
@@ -1039,6 +1046,47 @@ bool VR::EndFrame(const VRFrameResult& result)
             view.subImage.swapchain = g_eyeSwapchains[i].handle;
             view.subImage.imageRect = { { 0, 0 }, { int32_t(g_eyeSwapchains[i].width), int32_t(g_eyeSwapchains[i].height) } };
             view.subImage.imageArrayIndex = 0;
+        }
+
+        // The HUD panel: in front of the game camera, which stands at the
+        // recentred head's position and heading (or in front of the head until
+        // that is known). Its colours are premultiplied by their coverage.
+        if (result.hud && screenReleased)
+        {
+            XrCompositionLayerQuad& hudQuad = layer.hudQuad;
+            float distance = std::max(0.25f, Config::VRHudDistance.Value);
+
+            hudQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            hudQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            hudQuad.subImage.swapchain = g_screenSwapchain.handle;
+            hudQuad.subImage.imageRect = { { 0, 0 }, { int32_t(g_screenSwapchain.width), int32_t(g_screenSwapchain.height) } };
+            hudQuad.subImage.imageArrayIndex = 0;
+
+            if (g_baseValid)
+            {
+                hudQuad.space = g_runtime->AppSpace();
+                hudQuad.pose.orientation = { 0.0f, sinf(0.5f * g_baseYaw), 0.0f, cosf(0.5f * g_baseYaw) };
+                hudQuad.pose.position.x = g_basePosition.x - sinf(g_baseYaw) * distance;
+                hudQuad.pose.position.y = g_basePosition.y;
+                hudQuad.pose.position.z = g_basePosition.z - cosf(g_baseYaw) * distance;
+            }
+            else
+            {
+                hudQuad.space = g_runtime->ViewSpace();
+                hudQuad.pose.orientation = { 0.0f, 0.0f, 0.0f, 1.0f };
+                hudQuad.pose.position = { 0.0f, 0.0f, -distance };
+            }
+
+            hudQuad.size.width = std::max(0.1f, Config::VRHudWidth.Value);
+            hudQuad.size.height = hudQuad.size.width / std::clamp(result.screenAspectRatio, 0.25f, 4.0f);
+            layer.hud = true;
+        }
+
+        static bool s_hudShown;
+        if (layer.hud != s_hudShown)
+        {
+            LOGFN("[VR] HUD panel {}.", layer.hud ? "shown" : "hidden");
+            s_hudShown = layer.hud;
         }
 
         endFrame(layer);

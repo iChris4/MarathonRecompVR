@@ -311,6 +311,27 @@ static std::vector<RenderCommand> g_vrRecordedCommands;
 static bool g_vrPatchDraw;
 static bool g_vrPatchedConstantsBound;
 
+// VR: the same for the clip plane (in the shared constants), when enabled.
+static bool g_vrPatchClipPlane;
+static bool g_vrPatchedClipPlaneBound;
+
+// VR: the eye's transform of the vertices of the DrawPrimitiveUP being made
+// (VRDrawDecision::vertexTransform).
+static bool g_vrTransformVertices;
+static float g_vrVertexTransform[6];
+
+// VR: the HUD panel's texture (see VRDrawRoute in video_vr.h). In frames drawn
+// per eye, the game's 2D and ImGui are drawn into it once, premultiplied by
+// their coverage, and it goes to the headset as a panel over the eyes
+// (OutputVRImage into the screen image). Flat frames, and [VR] VRDebugReplay's
+// desktop test, lay it back over the back buffer (CompositeVRHud). The size
+// and format of the back buffer. Render thread only.
+static std::unique_ptr<GuestSurface> g_vrHudSurface;
+static bool g_vrHudUsed; // Cleared and drawn into this frame.
+static std::unique_ptr<RenderPipeline> g_vrHudOutputPipeline;
+static std::unique_ptr<RenderPipeline> g_vrHudCompositePipeline;
+static std::unique_ptr<RenderPipeline> g_imHudAdditivePipeline;
+
 std::unique_ptr<RenderDescriptorSet> g_textureDescriptorSet;
 static std::unique_ptr<RenderDescriptorSet> g_samplerDescriptorSet;
 
@@ -1034,6 +1055,12 @@ static void CreateImGuiBackend()
 
     pipelineDesc.renderTargetBlend[0].dstBlend = RenderBlend::ONE;
     g_imAdditivePipeline = g_device->createGraphicsPipeline(pipelineDesc);
+
+    // VR: into the HUD panel's texture, where alpha is coverage, additive
+    // drawing leaves it as it is.
+    pipelineDesc.renderTargetBlend[0].srcBlendAlpha = RenderBlend::ZERO;
+    pipelineDesc.renderTargetBlend[0].dstBlendAlpha = RenderBlend::ONE;
+    g_imHudAdditivePipeline = g_device->createGraphicsPipeline(pipelineDesc);
 }
 
 static void CheckSwapChain()
@@ -1072,6 +1099,38 @@ static void CheckSwapChain()
 
     g_backBuffer->width = Video::s_viewportWidth;
     g_backBuffer->height = Video::s_viewportHeight;
+}
+
+// VR: the HUD panel's texture follows the back buffer's size. Only made in VR
+// and for [VR] VRDebugReplay's desktop test.
+static void UpdateVRHudSurface(uint32_t width, uint32_t height)
+{
+    if (!VR::IsActive() && !Config::VRDebugReplay)
+        return;
+
+    if (g_vrHudSurface != nullptr && g_vrHudSurface->width == width && g_vrHudSurface->height == height)
+        return;
+
+    if (g_vrHudSurface == nullptr)
+    {
+        g_vrHudSurface = std::make_unique<GuestSurface>();
+        g_vrHudSurface->type = ResourceType::RenderTarget;
+        g_vrHudSurface->format = BACKBUFFER_FORMAT;
+        g_vrHudSurface->descriptorIndex = g_textureDescriptorAllocator.allocate();
+        VRTagResource(g_vrHudSurface.get(), "vrhud");
+    }
+    else
+    {
+        Video::WaitForGPU(); // Only when the game's screen changes size.
+    }
+
+    g_vrHudSurface->framebuffers.clear();
+    g_vrHudSurface->textureHolder = g_device->createTexture(RenderTextureDesc::Texture2D(width, height, 1, BACKBUFFER_FORMAT, RenderTextureFlag::RENDER_TARGET));
+    g_vrHudSurface->texture = g_vrHudSurface->textureHolder.get();
+    g_vrHudSurface->width = width;
+    g_vrHudSurface->height = height;
+    g_vrHudSurface->layout = RenderTextureLayout::UNKNOWN;
+    g_textureDescriptorSet->setTexture(g_vrHudSurface->descriptorIndex, g_vrHudSurface->texture, RenderTextureLayout::SHADER_READ);
 }
 
 static void BeginCommandList()
@@ -1113,6 +1172,8 @@ static void BeginCommandList()
         }
 
         g_backBuffer->texture = g_intermediaryBackBufferTexture.get();
+
+        UpdateVRHudSurface(width, height);
 
         // VR: the output texture has the headset images' size, the game's
         // picture being stretched into it.
@@ -1664,9 +1725,36 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     desc.renderTargetCount = 1;
     g_gammaCorrectionPipeline = g_device->createGraphicsPipeline(desc);
 
+    // VR: lays the HUD panel's texture (premultiplied) back over the back buffer.
+    desc = {};
+    desc.pipelineLayout = g_pipelineLayout.get();
+    desc.vertexShader = g_copyShader.get();
+    desc.pixelShader = g_copyColorShader.get();
+    desc.renderTargetFormat[0] = BACKBUFFER_FORMAT;
+    desc.renderTargetBlend[0].blendEnabled = true;
+    desc.renderTargetBlend[0].srcBlend = RenderBlend::ONE;
+    desc.renderTargetBlend[0].dstBlend = RenderBlend::INV_SRC_ALPHA;
+    desc.renderTargetBlend[0].blendOp = RenderBlendOperation::ADD;
+    desc.renderTargetBlend[0].srcBlendAlpha = RenderBlend::ZERO;
+    desc.renderTargetBlend[0].dstBlendAlpha = RenderBlend::ONE;
+    desc.renderTargetBlend[0].blendOpAlpha = RenderBlendOperation::ADD;
+    desc.renderTargetCount = 1;
+    g_vrHudCompositePipeline = g_device->createGraphicsPipeline(desc);
+
 #ifdef MARATHON_RECOMP_OPENXR
     if (VR::IsActive())
     {
+        auto hudShader = CREATE_SHADER(xr_hud_ps);
+
+        desc = {};
+        desc.pipelineLayout = g_pipelineLayout.get();
+        desc.vertexShader = g_copyShader.get();
+        desc.pixelShader = hudShader.get();
+        desc.renderTargetFormat[0] = VR::GetImageFormat();
+        desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+        desc.renderTargetCount = 1;
+        g_vrHudOutputPipeline = g_device->createGraphicsPipeline(desc);
+
         auto outputShader = CREATE_SHADER(xr_output_ps);
 
         desc = {};
@@ -2361,15 +2449,45 @@ static void SetFramebuffer(GuestSurface* renderTarget, GuestSurface* depthStenci
     }
 }
 
+// VR: clears the HUD panel's texture for the frame's first HUD draw.
+static void ClearVRHud()
+{
+    if (g_vrHudUsed)
+        return;
+
+    g_vrHudUsed = true;
+
+    AddBarrier(g_vrHudSurface.get(), RenderTextureLayout::COLOR_WRITE);
+    FlushBarriers();
+    SetFramebuffer(g_vrHudSurface.get(), nullptr, true);
+    g_commandLists[g_frame]->clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+}
+
 static void ProcRenderCommand(const RenderCommands::DrawImGui& args)
 {
+    // VR: on the HUD panel in frames drawn per eye (once).
+    VRDrawRoute route = g_vrHudSurface != nullptr ? VROnImGui() : VRDrawRoute::Draw;
+
+    if (route == VRDrawRoute::Skip)
+        return;
+
+    bool hud = route == VRDrawRoute::Hud;
+    GuestSurface* target = g_backBuffer;
+
+    if (hud)
+    {
+        ClearVRHud();
+        target = g_vrHudSurface.get();
+    }
+
     // Make sure the backbuffer is the current target.
-    AddBarrier(g_backBuffer, RenderTextureLayout::COLOR_WRITE);
+    AddBarrier(target, RenderTextureLayout::COLOR_WRITE);
     FlushBarriers();
-    SetFramebuffer(g_backBuffer, nullptr, false);
+    SetFramebuffer(target, nullptr, hud);
 
     auto& commandList = g_commandLists[g_frame];
     auto pipeline = g_imPipeline.get();
+    auto additivePipeline = hud ? g_imHudAdditivePipeline.get() : g_imAdditivePipeline.get();
 
     commandList->setGraphicsPipelineLayout(g_imPipelineLayout.get());
     commandList->setPipeline(pipeline);
@@ -2449,7 +2567,7 @@ static void ProcRenderCommand(const RenderCommands::DrawImGui& args)
                     break;
                 case ImGuiCallback::SetAdditive:
                 {
-                    auto pipelineToSet = callbackData->setAdditive.enabled ? g_imAdditivePipeline.get() : g_imPipeline.get();
+                    auto pipelineToSet = callbackData->setAdditive.enabled ? additivePipeline : g_imPipeline.get();
                     if (pipeline != pipelineToSet)
                     {
                         commandList->setPipeline(pipelineToSet);
@@ -3154,11 +3272,13 @@ static float ComputeGammaCorrection()
     return 1.0f / std::clamp(0.85f + offset, 0.1f, 4.0f);
 }
 
-// VR: stretches the game's picture over the output texture, gamma-corrected,
-// and copies it into a headset image (when there is one).
-static void OutputVRImage(RenderTexture* target)
+// VR: stretches the game's picture (or, hud, the HUD panel's texture) over the
+// output texture, gamma-corrected, and copies it into a headset image (when
+// there is one).
+static void OutputVRImage(RenderTexture* target, bool hud = false)
 {
     auto& commandList = g_commandLists[g_frame];
+    GuestSurface* source = hud ? g_vrHudSurface.get() : g_backBuffer;
 
     struct
     {
@@ -3168,19 +3288,19 @@ static void OutputVRImage(RenderTexture* target)
     } constants;
 
     constants.gamma = ComputeGammaCorrection();
-    constants.textureDescriptorIndex = g_intermediaryBackBufferTextureDescriptorIndex;
+    constants.textureDescriptorIndex = hud ? g_vrHudSurface->descriptorIndex : g_intermediaryBackBufferTextureDescriptorIndex;
     constants.inverseOutputSize[0] = 1.0f / float(g_vrOutputTextureWidth);
     constants.inverseOutputSize[1] = 1.0f / float(g_vrOutputTextureHeight);
 
     RenderTextureBarrier outputBarriers[] =
     {
-        RenderTextureBarrier(g_intermediaryBackBufferTexture.get(), RenderTextureLayout::SHADER_READ),
+        RenderTextureBarrier(source->texture, RenderTextureLayout::SHADER_READ),
         RenderTextureBarrier(g_vrOutputTexture.get(), RenderTextureLayout::COLOR_WRITE)
     };
 
     commandList->barriers(RenderBarrierStage::GRAPHICS, outputBarriers, std::size(outputBarriers));
     commandList->setGraphicsPipelineLayout(g_pipelineLayout.get());
-    commandList->setPipeline(g_vrOutputPipeline.get());
+    commandList->setPipeline(hud ? g_vrHudOutputPipeline.get() : g_vrOutputPipeline.get());
     commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
     commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 3);
     SetRootDescriptor(g_uploadAllocators[g_frame].allocate<false>(&constants, sizeof(constants), 0x100), 2);
@@ -3206,8 +3326,38 @@ static void OutputVRImage(RenderTexture* target)
         commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(target, RenderTextureLayout::COLOR_WRITE));
     }
 
-    // The intermediary was transitioned outside the back buffer's layout tracking.
-    g_backBuffer->layout = RenderTextureLayout::UNKNOWN;
+    // The source was transitioned outside its layout tracking.
+    source->layout = RenderTextureLayout::UNKNOWN;
+}
+
+// VR: lays the HUD panel's texture back over the back buffer, as the game
+// would have drawn it there: in frames the headset shows flat, and in
+// [VR] VRDebugReplay's desktop test.
+static void CompositeVRHud()
+{
+    if (!g_vrHudUsed)
+        return;
+
+    auto& commandList = g_commandLists[g_frame];
+    uint32_t width = g_backBuffer->width;
+    uint32_t height = g_backBuffer->height;
+
+    AddBarrier(g_vrHudSurface.get(), RenderTextureLayout::SHADER_READ);
+    AddBarrier(g_backBuffer, RenderTextureLayout::COLOR_WRITE);
+    FlushBarriers();
+    SetFramebuffer(g_backBuffer, nullptr, true);
+
+    commandList->setGraphicsPipelineLayout(g_pipelineLayout.get());
+    commandList->setPipeline(g_vrHudCompositePipeline.get());
+    commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
+    commandList->setViewports(RenderViewport(0.0f, 0.0f, float(width), float(height)));
+    commandList->setScissors(RenderRect(0, 0, width, height));
+    commandList->setGraphicsPushConstants(0, &g_vrHudSurface->descriptorIndex, 0, sizeof(uint32_t));
+    commandList->drawInstanced(3, 1, 0, 0);
+
+    g_dirtyStates.pipelineState = true;
+    g_dirtyStates.viewport = true;
+    g_dirtyStates.scissorRect = true;
 }
 
 // VR: scales the output texture into the window. Follows OutputVRImage, whose
@@ -3340,6 +3490,8 @@ static void RestoreVRFrameStart()
     g_dirtyStates = DirtyStates(true);
     g_vrPatchDraw = false;
     g_vrPatchedConstantsBound = false;
+    g_vrPatchClipPlane = false;
+    g_vrPatchedClipPlaneBound = false;
 
     auto& commandList = g_commandLists[g_frame];
     commandList->setGraphicsPipelineLayout(g_pipelineLayout.get());
@@ -3373,6 +3525,8 @@ static void ExecuteVROutput()
 
     g_vrRecording = false;
 
+    g_vrFrameResult.hud = false;
+
     if (immersive)
     {
         OutputVRImage(g_vrImages.eyes[0]);
@@ -3381,11 +3535,23 @@ static void ExecuteVROutput()
         ReplayVRFrame();
         OutputVRImage(g_vrImages.eyes[1]);
 
+        // The HUD panel goes to the screen's image, which immersive frames
+        // leave free, and is shown over the eyes.
+        if (g_vrHudUsed && g_vrImages.screen != nullptr && g_vrHudOutputPipeline != nullptr)
+        {
+            OutputVRImage(g_vrImages.screen, true);
+            g_vrFrameResult.hud = true;
+        }
+
         g_vrFrameResult.mode = VRFrameMode::Immersive;
         g_vrFrameResult.views = views;
     }
     else
     {
+        // The HUD was drawn apart, for a panel, but the frame goes on the
+        // floating screen after all.
+        CompositeVRHud();
+
         OutputVRImage(g_vrImages.screen);
         MirrorVROutput();
 
@@ -3407,9 +3573,12 @@ static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
         auto swapChainTexture = g_swapChain->getTexture(g_backBufferIndex);
         if (g_backBuffer->texture == g_intermediaryBackBufferTexture.get())
         {
-            // [VR] VRDebugReplay: the desktop test of the right eye's replay.
+            // [VR] VRDebugReplay: the desktop test of the right eye's replay,
+            // and of the HUD drawn apart for the panel.
             if (g_vrRecording)
                 ReplayVRFrame();
+
+            CompositeVRHud();
 
             struct
             {
@@ -3510,7 +3679,10 @@ static void ProcRenderCommand(const RenderCommands::BeginCommandList& cmd)
     if (g_vrRecording)
         SnapshotVRFrameStart();
 
-    VRBeginRenderFrame(stereo);
+    // The HUD may be drawn apart for the panel when the frame is replayed,
+    // which then leaves it out.
+    g_vrHudUsed = false;
+    VRBeginRenderFrame(stereo, g_vrRecording && g_vrHudSurface != nullptr);
 }
 
 static GuestSurface* GetBackBuffer()
@@ -4339,25 +4511,215 @@ static void ProcRenderCommand(const RenderCommands::AddPipeline& args)
     }
 }
 
-// VR: looks at each draw before its state is flushed (video_vr.cpp).
-static void PrepareVRDraw()
+// VR: looks at each draw before its state is flushed (video_vr.cpp), and
+// returns how it is drawn. up: a DrawPrimitiveUP's vertices.
+static VRDrawRoute PrepareVRDraw(const RenderCommands::DrawPrimitiveUP* up = nullptr)
 {
     g_vrPatchDraw = false;
+    g_vrTransformVertices = false;
+    VRDrawRoute route = VRDrawRoute::Draw;
 
     if (VRIsAnalysingDraws())
     {
-        VRDrawState state;
+        VRDrawState state{};
         state.vertexShader = g_pipelineState.vertexShader;
         state.pixelShader = g_pipelineState.pixelShader;
         state.renderTarget = g_renderTarget;
         state.depthStencil = g_depthStencil;
+        state.intoBackBuffer = g_pipelineState.colorWriteEnable != 0 && g_renderTarget != nullptr && g_backBuffer != nullptr &&
+            g_renderTarget->texture == g_backBuffer->texture;
         state.vertexShaderConstants = g_vertexShaderConstants;
+        state.textures = g_textures;
 
-        g_vrPatchDraw = VROnDraw(state);
+        if (up != nullptr)
+        {
+            state.vertices = reinterpret_cast<const uint8_t*>(up->vertexStreamZeroData);
+            state.vertexStride = up->vertexStreamZeroStride;
+            state.vertexCount = up->primitiveCount;
+        }
+
+        VRDrawDecision decision = VROnDraw(state);
+        g_vrPatchDraw = decision.patch;
+        g_vrTransformVertices = decision.transformVertices && up != nullptr;
+        memcpy(g_vrVertexTransform, decision.vertexTransform, sizeof(g_vrVertexTransform));
+
+        // The HUD panel's routes need its texture; draws skipped in VR are skipped anyway.
+        if (g_vrHudSurface != nullptr || decision.route == VRDrawRoute::Skip)
+            route = decision.route;
     }
+
+    g_vrPatchClipPlane = g_vrPatchDraw && g_sharedConstants.clipPlaneEnabled;
 
     if (g_vrPatchDraw || g_vrPatchedConstantsBound)
         g_dirtyStates.vertexShaderConstants = true;
+
+    if (g_vrPatchClipPlane || g_vrPatchedClipPlaneBound)
+        g_dirtyStates.sharedConstants = true;
+
+    return route;
+}
+
+// VR: the eye's transform of a DrawPrimitiveUP's vertices, on their upload copy
+// (host byte order): the first two floats of each.
+static void TransformVRVertices(uint8_t* vertices, uint32_t count, uint32_t stride)
+{
+    if (!g_vrTransformVertices || vertices == nullptr || stride < 8)
+        return;
+
+    const float* m = g_vrVertexTransform;
+
+    for (uint32_t i = 0; i < count; i++)
+    {
+        float* position = reinterpret_cast<float*>(vertices + size_t(i) * stride);
+        float x = position[0];
+        float y = position[1];
+
+        position[0] = x * m[0] + y * m[1] + m[2];
+        position[1] = x * m[3] + y * m[4] + m[5];
+    }
+}
+
+// VR: the game's state a draw into the HUD panel's texture changes.
+struct VRHudDrawSavedState
+{
+    GuestSurface* renderTarget;
+    bool alphaBlendEnable;
+    RenderBlend srcBlend;
+    RenderBlend destBlend;
+    RenderBlendOperation blendOp;
+    RenderBlend srcBlendAlpha;
+    RenderBlend destBlendAlpha;
+    RenderBlendOperation blendOpAlpha;
+    uint32_t colorWriteEnable;
+};
+
+static VRHudDrawSavedState g_vrHudDrawSavedState;
+
+// A colour blend factor for alpha (D3D12 refuses colour factors there).
+static RenderBlend ToVRAlphaBlendFactor(RenderBlend factor)
+{
+    switch (factor)
+    {
+    case RenderBlend::SRC_COLOR:
+        return RenderBlend::SRC_ALPHA;
+    case RenderBlend::INV_SRC_COLOR:
+        return RenderBlend::INV_SRC_ALPHA;
+    case RenderBlend::DEST_COLOR:
+        return RenderBlend::DEST_ALPHA;
+    case RenderBlend::INV_DEST_COLOR:
+        return RenderBlend::INV_DEST_ALPHA;
+    default:
+        return factor;
+    }
+}
+
+// VR: the draw being made goes into the HUD panel's texture (until
+// EndVRHudDraw). The texture holds colours premultiplied by their coverage,
+// with the coverage in alpha, so that it can be laid over any picture.
+//
+// cover: the draw is also drawn as the game made it, into the back buffer; in
+// the texture, only what it leaves of what is under it (its destination
+// factor) is applied, so a fade fades the HUD drawn before it as well. False
+// when that leaves the HUD as it is.
+static bool BeginVRHudDraw(bool cover)
+{
+    auto& s = g_pipelineState;
+    RenderBlend destBlend = s.alphaBlendEnable ? s.destBlend : RenderBlend::ZERO;
+    bool minMax = s.alphaBlendEnable && (s.blendOp == RenderBlendOperation::MIN || s.blendOp == RenderBlendOperation::MAX);
+
+    if (cover && (!g_vrHudUsed || s.colorWriteEnable == 0 || destBlend == RenderBlend::ONE || minMax))
+        return false;
+
+    auto& saved = g_vrHudDrawSavedState;
+    saved.renderTarget = g_renderTarget;
+    saved.alphaBlendEnable = s.alphaBlendEnable;
+    saved.srcBlend = s.srcBlend;
+    saved.destBlend = s.destBlend;
+    saved.blendOp = s.blendOp;
+    saved.srcBlendAlpha = s.srcBlendAlpha;
+    saved.destBlendAlpha = s.destBlendAlpha;
+    saved.blendOpAlpha = s.blendOpAlpha;
+    saved.colorWriteEnable = s.colorWriteEnable;
+
+    if (cover)
+    {
+        s.alphaBlendEnable = true;
+        s.srcBlend = RenderBlend::ZERO;
+        s.destBlend = destBlend;
+        s.blendOp = RenderBlendOperation::ADD;
+        s.srcBlendAlpha = RenderBlend::ZERO;
+        s.destBlendAlpha = ToVRAlphaBlendFactor(destBlend);
+        s.blendOpAlpha = RenderBlendOperation::ADD;
+        s.colorWriteEnable = uint32_t(RenderColorWriteEnable::ALL);
+    }
+    else
+    {
+        // Coverage: what the draw lays over the texture, unless it adds light.
+        if (s.alphaBlendEnable && !minMax)
+        {
+            bool additive = destBlend == RenderBlend::ONE;
+            s.srcBlendAlpha = additive ? RenderBlend::ZERO : RenderBlend::ONE;
+            s.destBlendAlpha = additive ? RenderBlend::ONE : ToVRAlphaBlendFactor(destBlend);
+            s.blendOpAlpha = RenderBlendOperation::ADD;
+        }
+
+        if (s.colorWriteEnable != 0)
+            s.colorWriteEnable |= uint32_t(RenderColorWriteEnable::ALPHA);
+    }
+
+    ClearVRHud();
+
+    g_renderTarget = g_vrHudSurface.get();
+    g_dirtyStates.renderTargetAndDepthStencil = true;
+    g_dirtyStates.pipelineState = true;
+    return true;
+}
+
+static void EndVRHudDraw()
+{
+    auto& s = g_pipelineState;
+    const auto& saved = g_vrHudDrawSavedState;
+    g_renderTarget = saved.renderTarget;
+    s.alphaBlendEnable = saved.alphaBlendEnable;
+    s.srcBlend = saved.srcBlend;
+    s.destBlend = saved.destBlend;
+    s.blendOp = saved.blendOp;
+    s.srcBlendAlpha = saved.srcBlendAlpha;
+    s.destBlendAlpha = saved.destBlendAlpha;
+    s.blendOpAlpha = saved.blendOpAlpha;
+    s.colorWriteEnable = saved.colorWriteEnable;
+
+    g_dirtyStates.renderTargetAndDepthStencil = true;
+    g_dirtyStates.pipelineState = true;
+}
+
+static void FlushRenderStateForRenderThread();
+
+// Flushes the render state and draws, along the draw's VR route.
+template<typename Draw>
+static void DrawWithVRRoute(VRDrawRoute route, const Draw& draw)
+{
+    if (route == VRDrawRoute::Skip)
+        return;
+
+    if (route == VRDrawRoute::Hud)
+    {
+        BeginVRHudDraw(false);
+        FlushRenderStateForRenderThread();
+        draw();
+        EndVRHudDraw();
+        return;
+    }
+
+    FlushRenderStateForRenderThread();
+    draw();
+
+    if (route == VRDrawRoute::DrawAndHud && BeginVRHudDraw(true))
+    {
+        FlushRenderStateForRenderThread();
+        draw();
+        EndVRHudDraw();
+    }
 }
 
 static constexpr int32_t COMMON_DEPTH_BIAS_VALUE = static_cast<int32_t>((1 << 24) * 0.002f);
@@ -4479,7 +4841,21 @@ static void FlushRenderStateForRenderThread()
 
     if (g_dirtyStates.sharedConstants)
     {
-        auto sharedConstants = g_uploadAllocators[g_frame].allocate<false>(&g_sharedConstants, sizeof(g_sharedConstants), 0x100);
+        const SharedConstants* shared = &g_sharedConstants;
+
+        // VR: the clip plane through this draw's camera patch, on a copy.
+        SharedConstants patchedShared;
+
+        if (g_vrPatchClipPlane)
+        {
+            patchedShared = g_sharedConstants;
+            VRPatchClipPlane(patchedShared.clipPlane);
+            shared = &patchedShared;
+        }
+
+        g_vrPatchedClipPlaneBound = g_vrPatchClipPlane;
+
+        auto sharedConstants = g_uploadAllocators[g_frame].allocate<false>(shared, sizeof(g_sharedConstants), 0x100);
         SetRootDescriptor(sharedConstants, 2);
     }
 
@@ -4507,20 +4883,20 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
 {
     SetPrimitiveType(args.primitiveType);
 
-    PrepareVRDraw();
-    FlushRenderStateForRenderThread();
-
-    auto& commandList = g_commandLists[g_frame];
-    commandList->drawInstanced(args.primitiveCount, 1, args.startVertex, 0);
+    DrawWithVRRoute(PrepareVRDraw(), [&]()
+        {
+            g_commandLists[g_frame]->drawInstanced(args.primitiveCount, 1, args.startVertex, 0);
+        });
 }
 
 static void ProcRenderCommand(const RenderCommands::DrawIndexedPrimitive& args)
 {
     SetPrimitiveType(args.primitiveType);
-    PrepareVRDraw();
-    FlushRenderStateForRenderThread();
 
-    g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, 1, args.startIndex, args.baseVertexIndex, 0);
+    DrawWithVRRoute(PrepareVRDraw(), [&]()
+        {
+            g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, 1, args.startIndex, args.baseVertexIndex, 0);
+        });
 }
 
 static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
@@ -4543,13 +4919,16 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
     else if (!g_capabilities.triangleFan && args.primitiveType == D3DPT_TRIANGLEFAN)
         indexCount = g_triangleFanIndexData.prepare(args.primitiveCount);
 
-    PrepareVRDraw();
-    FlushRenderStateForRenderThread();
+    VRDrawRoute route = PrepareVRDraw(&args);
+    TransformVRVertices(allocation.memory, args.primitiveCount, args.vertexStreamZeroStride);
 
-    if (indexCount != 0)
-        g_commandLists[g_frame]->drawIndexedInstanced(indexCount, 1, 0, 0, 0);
-    else
-        g_commandLists[g_frame]->drawInstanced(args.primitiveCount, 1, 0, 0);
+    DrawWithVRRoute(route, [&]()
+        {
+            if (indexCount != 0)
+                g_commandLists[g_frame]->drawIndexedInstanced(indexCount, 1, 0, 0, 0);
+            else
+                g_commandLists[g_frame]->drawInstanced(args.primitiveCount, 1, 0, 0);
+        });
 }
 
 static void ProcRenderCommand(const RenderCommands::SetVertexDeclaration& args)
@@ -4664,7 +5043,6 @@ static void ProcRenderCommand(const RenderCommands::VREndPass& args)
 {
     VRProcEndPass();
 }
-
 // VR: a command of the frame being recorded (g_vrRecording), before it runs.
 static void RecordVRCommand(const RenderCommand& command)
 {

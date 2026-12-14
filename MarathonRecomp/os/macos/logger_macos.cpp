@@ -6,6 +6,8 @@ void os::logger::Init()
 
 void os::logger::Log(const std::string_view str, ELogType type, const char* func)
 {
+    LogToFile(str, func);
+
     if (func)
     {
         fmt::println("[{}] {}", func, str);

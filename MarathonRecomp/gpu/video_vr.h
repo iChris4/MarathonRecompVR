@@ -33,8 +33,9 @@ void VRNotePlayerPosition(float x, float y, float z);
 
 // Render thread: frame boundaries (BeginCommandList, ExecuteCommandList).
 // stereo: the frame is recorded to be drawn again for the right eye, so it is
-// drawn for the left eye (unless split screen holds it flat).
-void VRBeginRenderFrame(bool stereo);
+// drawn for the left eye (unless split screen holds it flat). hudPanel: the
+// frame's HUD may be drawn apart, into the HUD panel's texture (see VRDrawRoute).
+void VRBeginRenderFrame(bool stereo, bool hudPanel);
 void VREndRenderFrame();
 
 // Render thread, at the frame's end: the frame was drawn for the left eye
@@ -62,14 +63,72 @@ struct VRDrawState
     GuestSurface* renderTarget;
     GuestSurface* depthStencil;
 
+    // The draw writes colour into the back buffer.
+    bool intoBackBuffer;
+
     // The game's vertex shader constants, in guest byte order (256 float4).
     const uint32_t* vertexShaderConstants;
+
+    // DrawPrimitiveUP: the game's vertices (guest byte order), else null.
+    const uint8_t* vertices;
+    uint32_t vertexStride;
+    uint32_t vertexCount;
+
+    // The textures bound (16), for the logs.
+    GuestTexture* const* textures;
 };
 
-// Render thread: every draw, before its state is flushed, while
-// VRIsAnalysingDraws. True when its vertex constants must be uploaded patched
-// (VRPatchVertexConstants on a copy).
-bool VROnDraw(const VRDrawState& state);
+// The HUD panel. In frames drawn per eye, once the world has been drawn, the
+// game's 2D drawn into the back buffer (the csd, font, gindows and
+// MaskCopyFilter shaders) and
+// ImGui are drawn once, into a texture of their own, which the headset shows on
+// a panel in front of the game camera. Fades covering the whole screen stay
+// over the whole view, in each eye.
+enum class VRDrawRoute
+{
+    // Drawn as the game made it (with the eye's patch, if any).
+    Draw,
+
+    // Drawn into the HUD texture instead (the left eye's pass).
+    Hud,
+
+    // Drawn as the game made it, and what it leaves of what is under it is
+    // applied to the HUD drawn so far (the left eye's pass): a fade, or
+    // anything else drawn into the back buffer over the HUD.
+    DrawAndHud,
+
+    // Not drawn: a HUD draw in the right eye's replay.
+    Skip
+};
+
+struct VRDrawDecision
+{
+    // The vertex constants must be uploaded patched (VRPatchVertexConstants on
+    // a copy), and the clip plane (VRPatchClipPlane), if enabled.
+    bool patch = false;
+
+    // DrawPrimitiveUP: the first two floats of each vertex become
+    // (x * m[0] + y * m[1] + m[2], x * m[3] + y * m[4] + m[5]) for this eye.
+    // The quads placed on the screen around a point of the world (the enemies'
+    // gauges, the icons over people's heads) are offset from it in screen
+    // axes: they turn with the eye and keep the size the game's field of view
+    // gives them. The sun's glow is shaped as the sky around the sun looks
+    // from the eye instead.
+    bool transformVertices = false;
+    float vertexTransform[6]{};
+
+    VRDrawRoute route = VRDrawRoute::Draw;
+};
+
+// Render thread: every draw, before its state is flushed, while VRIsAnalysingDraws.
+VRDrawDecision VROnDraw(const VRDrawState& state);
+
+// Render thread: ImGui is drawn (Draw, Hud or Skip).
+VRDrawRoute VROnImGui();
 
 // Applies the current draw's patch to a copy of the vertex constants (guest byte order).
 void VRPatchVertexConstants(uint32_t* constants);
+
+// Applies the current draw's patch to a copy of the clip plane (in clip space,
+// so that the patched positions are clipped where the game's were).
+void VRPatchClipPlane(float* plane);

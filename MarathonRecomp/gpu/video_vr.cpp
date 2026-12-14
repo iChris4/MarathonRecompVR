@@ -11,7 +11,9 @@
 #include <xr/xr.h>
 #include <xr/xr_math.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -217,7 +219,13 @@ void VRParseShaderConstants(GuestShader* shader, const be<uint32_t>* function, u
     std::string_view file(filename);
     size_t slash = file.find_last_of('/');
     std::string_view baseName = (slash == std::string_view::npos) ? file : file.substr(slash + 1);
-    info.twoD = baseName == "csd.fxo" || baseName == "csdBG.fxo" || baseName == "font.fxo" || baseName == "gindows.fxo";
+    // MaskCopyFilter: the HUD's pictures through a mask (HUDPopupScreen: the
+    // radar map).
+    info.twoD = baseName == "csd.fxo" || baseName == "csdBG.fxo" || baseName == "font.fxo" || baseName == "gindows.fxo" ||
+        baseName == "MaskCopyFilter.fxo";
+    info.lensFlare = baseName == "lensflare.fxo";
+    info.balloonIcon = baseName == "balloonicon.fxo";
+    info.csd3D = baseName == "csd3D.fxo";
 
     bool dumping = Config::VRDiagnostics;
     std::string dump;
@@ -241,6 +249,7 @@ void VRParseShaderConstants(GuestShader* shader, const be<uint32_t>* function, u
 
         constexpr uint32_t ConstantInfoSize = 20;
         constexpr uint16_t RegisterSetFloat4 = 2;
+        constexpr uint16_t RegisterSetSampler = 3;
         static constexpr char RegisterPrefixes[] = { 'b', 'i', 'c', 's' };
 
         for (uint32_t i = 0; i < constantCount; i++)
@@ -262,6 +271,9 @@ void VRParseShaderConstants(GuestShader* shader, const be<uint32_t>* function, u
 
             if (dumping)
                 dump += fmt::format(" {} {}{}x{}", name, registerSet < std::size(RegisterPrefixes) ? RegisterPrefixes[registerSet] : '?', registerIndex, registerCount);
+
+            if (registerSet == RegisterSetSampler)
+                info.sampled = true;
 
             if (registerSet != RegisterSetFloat4)
                 continue;
@@ -346,6 +358,20 @@ static const char* GetVRCameraTypeName(uint32_t index)
 static bool IsVRMainCameraType(uint32_t index)
 {
     return index <= 6 || index == 13 || index == 14;
+}
+
+// The cameras the water's reflections are drawn from (render_reflection.lua),
+// the main cameras mirrored, which VR mirrors each eye's for.
+static bool IsVRReflectionCameraType(uint32_t index)
+{
+    return index == 11 || index == 12;
+}
+
+// The sky's cameras (mainsky, reflectionsky). The sky shaders centre the dome
+// on the camera: it is meant to be infinitely far, without parallax.
+static bool IsVRSkyCameraType(uint32_t index)
+{
+    return index == 2 || index == 12;
 }
 
 // A camera as it was applied, copied when the game applies it so that the
@@ -485,10 +511,19 @@ static VRCameraSnapshot g_vrMainCamera;
 // for the camera applied (its serial), the eye (-1 for the desktop test) and
 // the test's offset.
 static VRMatrix g_vrPatch;
+static VRMatrix g_vrPatchInverse; // For the clip plane.
 static bool g_vrPatchValid;
+static bool g_vrPatchInverseValid;
+
+// For the patched camera, how an offset on the screen (in normalised device
+// coordinates) maps to the eye's: the game's field of view to the eye's, and
+// the eye's roll. Identity without an eye (the desktop test).
+static double g_vrScreenTransform[4] = { 1.0, 0.0, 0.0, 1.0 };
+static bool g_vrScreenTransformIdentity = true;
 static uint32_t g_vrPatchSerial = UINT32_MAX;
 static int32_t g_vrPatchEye = -1;
 static float g_vrPatchOffset;
+static bool g_vrPatchAtInfinity;
 static const VRShaderInfo* g_vrPatchShader;
 
 // Stereo: the frame is drawn for the left eye as the game's commands run, then
@@ -506,6 +541,15 @@ static bool g_vrViewsLatched;
 static VRViews g_vrViews;
 static VRMatrix g_vrEyeFromView[2];
 static double g_vrEyeFrustum[2][4];
+
+// The HUD panel (VRDrawRoute): the frame may draw its HUD apart, and in the
+// eye's pass being drawn, the draws through a main camera so far (the HUD
+// follows the world) and the HUD draws so far (what is drawn into the back
+// buffer after them covers them).
+static bool g_vrHudPanel;
+static uint32_t g_vrEyeWorldDraws;
+static uint32_t g_vrEyeHudDraws;
+static uint32_t g_vrFrame2DBeforeWorld; // The left eye's 2D into the back buffer before the world, for the log.
 
 // Split screen: each screen has its own main camera. A frame that applies more
 // than one main camera object is drawn flat (the patch stops when the second
@@ -533,6 +577,8 @@ struct VRPassLog
     uint32_t perspectiveDraws = 0;
     uint32_t twoDDraws = 0;
     uint32_t patchedDraws = 0;
+    uint32_t hudDraws = 0; // On the HUD panel.
+    uint32_t coverDraws = 0; // Covering the HUD panel too.
     std::string firstShader; // The first draw through a camera.
 
     // At the first draw declaring g_MatP: the largest difference from the
@@ -575,6 +621,28 @@ struct VRStatistics
     float viewDifferenceColumns = 0.0f;
     std::unordered_map<std::string, uint32_t> outside; // "shader|camera|target" -> draws
     std::unordered_map<std::string, uint32_t> cameras; // Camera name (type) -> applications.
+
+    // The HUD panel (the left eye's pass).
+    uint32_t hudFrames = 0;
+    uint32_t hudDraws = 0;
+    uint32_t hudImGuiFrames = 0;
+    uint32_t overlayDraws = 0; // Fades over the whole view.
+    uint32_t coverDraws = 0; // Other draws into the back buffer over the HUD.
+    uint32_t backBuffer2DBefore = 0; // 2D into the back buffer before the world (left in the view).
+    std::unordered_map<std::string, uint32_t> covering; // Shader -> draws over the HUD.
+
+    // The largest untextured 2D draw into the back buffer (by its bounds), to
+    // check the fade test: its vertices, bounds and the target's size.
+    float untexturedArea = -1.0f;
+    std::string untextured;
+
+    // The render targets the draws through a camera read ("shaders | camera
+    // type | target: s<i>=name"), the lens flare and balloon icon draws (one
+    // sample of each kind), and the reflection camera against the main one.
+    std::unordered_map<std::string, uint32_t> sampling;
+    std::unordered_map<std::string, uint32_t> watched;
+    std::unordered_map<std::string, std::string> watchedSample;
+    std::string reflection;
 };
 
 static VRStatistics g_vrStatistics;
@@ -596,11 +664,15 @@ bool VRIsAnalysingDraws()
     return g_vrAnalysing;
 }
 
-void VRBeginRenderFrame(bool stereo)
+void VRBeginRenderFrame(bool stereo, bool hudPanel)
 {
-    g_vrAnalysing = VR::IsActive() || Config::VRDiagnostics || Config::VRDebugEyeOffset != 0.0f;
+    g_vrAnalysing = VR::IsActive() || Config::VRDiagnostics || Config::VRDebugEyeOffset != 0.0f || Config::VRDebugReplay;
 
     g_vrStereo = stereo && g_vrSplitScreenHold == 0;
+    g_vrHudPanel = hudPanel && g_vrAnalysing && g_vrSplitScreenHold == 0;
+    g_vrEyeWorldDraws = 0;
+    g_vrEyeHudDraws = 0;
+    g_vrFrame2DBeforeWorld = 0;
     g_vrEye = 0;
     g_vrReplaying = false;
     g_vrFrameImmersive = false;
@@ -669,12 +741,12 @@ static void LogVRFrame()
         if (pass.checkedView)
             checks += fmt::format(" V vs c76: {:.2g} by rows, {:.2g} by columns.", pass.viewDifferenceRows, pass.viewDifferenceColumns);
 
-        LOGFN("[VR]   #{} {}: camera {}, into {} {}x{} (depth {}). Draws {}, through a camera {} (perspective {}, patched {}), 2D {}; first camera shader {}.{}",
+        LOGFN("[VR]   #{} {}: camera {}, into {} {}x{} (depth {}). Draws {}, through a camera {} (perspective {}, patched {}), 2D {} (on the HUD panel {}, covering it {}); first camera shader {}.{}",
             i,
             pass.world ? fmt::format("world pass {} (mode {:X}, passes {:X})", GetVRCameraTypeName(pass.cameraIndex), pass.modeFlags, pass.passFlags) : std::string("outside"),
             pass.camera.empty() ? "-" : pass.camera,
             pass.target, pass.width, pass.height, pass.depth,
-            pass.draws, pass.cameraDraws, pass.perspectiveDraws, pass.patchedDraws, pass.twoDDraws,
+            pass.draws, pass.cameraDraws, pass.perspectiveDraws, pass.patchedDraws, pass.twoDDraws, pass.hudDraws, pass.coverDraws,
             pass.firstShader.empty() ? "-" : pass.firstShader, checks);
     }
 }
@@ -691,6 +763,36 @@ static void LogVRStatistics()
         LOGFN("[VR] Last 5 s, headset: {} frames drawn per eye, {} on the floating screen ({} with several main cameras: split screen).",
             s.immersiveFrames, s.flatFrames, s.splitScreenFrames);
     }
+
+    if (s.hudFrames != 0 || s.backBuffer2DBefore != 0)
+    {
+        LOGFN("[VR] Last 5 s, HUD panel: {} frames with a HUD, {} draws on the panel, ImGui in {} frames; {} fades over the whole view, {} other draws covering the panel; {} 2D draws into the back buffer before the world (left in the view).",
+            s.hudFrames, s.hudDraws, s.hudImGuiFrames, s.overlayDraws, s.coverDraws, s.backBuffer2DBefore);
+
+        std::vector<std::pair<std::string, uint32_t>> covering(s.covering.begin(), s.covering.end());
+        std::sort(covering.begin(), covering.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+
+        for (size_t i = 0; i < covering.size() && i < 5; i++)
+            LOGFN("[VR] Last 5 s, draws covering the HUD panel: {} x{}.", covering[i].first, covering[i].second);
+    }
+
+    if (!s.untextured.empty())
+        LOGFN("[VR] Last 5 s, largest untextured 2D draw into the back buffer: {}.", s.untextured);
+
+    if (!s.sampling.empty())
+    {
+        std::vector<std::pair<std::string, uint32_t>> sampling(s.sampling.begin(), s.sampling.end());
+        std::sort(sampling.begin(), sampling.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+
+        for (size_t i = 0; i < sampling.size() && i < 24; i++)
+            LOGFN("[VR] Last 5 s, draws through a camera reading render targets: {} x{}.", sampling[i].first, sampling[i].second);
+    }
+
+    for (const auto& [key, count] : s.watched)
+        LOGFN("[VR] Last 5 s, {} x{}; first: {}.", key, count, s.watchedSample[key]);
+
+    if (!s.reflection.empty())
+        LOGFN("[VR] Last 5 s, reflection camera: {}", s.reflection);
 
     LOGFN("[VR] Last 5 s, marker checks (the camera's matrix by rows or by columns as the registers): projection {} (largest difference from c84 {:.2g} by rows, {:.2g} by columns), view {} (from c76 {:.2g}, {:.2g}).",
         s.projectionChecks, s.projectionDifferenceRows, s.projectionDifferenceColumns,
@@ -767,6 +869,13 @@ void VREndRenderFrame()
 
     VRStatistics& s = g_vrStatistics;
     s.frames++;
+
+    if (g_vrEyeHudDraws != 0)
+        s.hudFrames++;
+
+    // 2D left in the view because it came before the world.
+    if (g_vrEyeWorldDraws != 0)
+        s.backBuffer2DBefore += g_vrFrame2DBeforeWorld;
 
     if (g_vrSplitScreenFrame)
     {
@@ -852,6 +961,76 @@ void VRProcSetCamera(uint32_t slot)
     }
 
     g_vrStatistics.cameras[key]++;
+
+    // The reflection camera against the last main camera (row vectors): Vr * V^-1
+    // is a reflection in world space if Vr = R * V, V^-1 * Vr one in the main
+    // camera's view space if Vr = V * F.
+    if (Config::VRDiagnostics && g_vrPassDepth > 0 && (g_vrPassCameraIndex == 11 || g_vrPassCameraIndex == 12) &&
+        g_vrStatistics.reflection.empty() && g_vrMainViewValid)
+    {
+        auto format = [](const VRMatrix& matrix)
+            {
+                std::string text;
+
+                for (int i = 0; i < 4; i++)
+                    text += fmt::format("({:.4f} {:.4f} {:.4f} {:.4f})", matrix.m[i][0], matrix.m[i][1], matrix.m[i][2], matrix.m[i][3]);
+
+                return text;
+            };
+
+        VRMatrix view = VRViewToRowVectors(g_vrMainView);
+        VRMatrix reflectionView = VRViewToRowVectors(g_vrCamera.view);
+        VRMatrix inverse;
+
+        if (VRMatrixInvert(view, inverse))
+        {
+            const VRMatrix& r = reflectionView;
+            double determinant =
+                r.m[0][0] * (r.m[1][1] * r.m[2][2] - r.m[1][2] * r.m[2][1]) -
+                r.m[0][1] * (r.m[1][0] * r.m[2][2] - r.m[1][2] * r.m[2][0]) +
+                r.m[0][2] * (r.m[1][0] * r.m[2][1] - r.m[1][1] * r.m[2][0]);
+
+            // The clip plane is given in clip space: in world space it is
+            // (Vr * Pr) * plane (a column), and R the reflection through it.
+            VRMatrix reflectionViewProjection = VRMatrixMultiply(reflectionView, VRProjectionToRowVectors(g_vrCamera.projection));
+            double plane[4]{};
+
+            for (int i = 0; i < 4; i++)
+            {
+                for (int j = 0; j < 4; j++)
+                    plane[i] += reflectionViewProjection.m[i][j] * g_vrCamera.clipPlane[j];
+            }
+
+            double length = std::sqrt(plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2]);
+            std::string flip = "-";
+
+            if (length > 1e-9)
+            {
+                for (double& value : plane)
+                    value /= length;
+
+                VRMatrix reflection = VRMatrixIdentity();
+
+                for (int i = 0; i < 3; i++)
+                {
+                    for (int j = 0; j < 3; j++)
+                        reflection.m[i][j] -= 2.0 * plane[i] * plane[j];
+
+                    reflection.m[3][i] = -2.0 * plane[3] * plane[i];
+                }
+
+                flip = format(VRMatrixMultiply(VRMatrixMultiply(inverse, reflection), reflectionView));
+            }
+
+            g_vrStatistics.reflection = fmt::format("{} ({}), {} projection, clip plane {} ({:.4f} {:.4f} {:.4f} {:.4f}), in world space ({:.4f} {:.4f} {:.4f} {:.4f}); view determinant {:.4f}; "
+                "Vr*V^-1 {}; V^-1*Vr {}; V^-1*R*Vr {}; P {}; main P {}.",
+                g_vrCamera.name, GetVRCameraTypeName(g_vrPassCameraIndex), g_vrCamera.projectionType == 0 ? "perspective" : "other",
+                g_vrCamera.clipPlaneEnabled ? "on" : "off", g_vrCamera.clipPlane[0], g_vrCamera.clipPlane[1], g_vrCamera.clipPlane[2], g_vrCamera.clipPlane[3],
+                plane[0], plane[1], plane[2], plane[3],
+                determinant, format(VRMatrixMultiply(reflectionView, inverse)), format(VRMatrixMultiply(inverse, reflectionView)), flip,
+                format(VRProjectionToRowVectors(g_vrCamera.projection)), format(VRProjectionToRowVectors(g_vrMainCamera.projection)));
+        }
+    }
 }
 
 void VRProcBeginPass(uint32_t cameraIndex, uint32_t modeFlags, uint32_t passFlags)
@@ -939,18 +1118,27 @@ static bool LatchVRViews()
 // C = P^-1 * E * P' for the camera applied (row vectors: clip' = clip * C).
 // In stereo, E is the eye's transform from the camera's view space and P' the
 // camera's projection with the eye's frustum; for the desktop test, E moves
-// the eye along the view's x axis by the offset and P' = P.
-static bool UpdateVRPatch()
+// the eye along the view's x axis by the offset and P' = P. At infinity, E
+// keeps only the eye's rotation: for what the game places at a distance in a
+// direction and means to be infinitely far (the sun of the lens flare).
+static bool UpdateVRPatch(bool atInfinity)
 {
     int32_t eye = g_vrStereo ? int32_t(g_vrEye) : -1;
 
-    if (g_vrPatchSerial == g_vrCameraSerial && g_vrPatchEye == eye && g_vrPatchOffset == g_vrDebugEyeOffset)
+    if (g_vrPatchSerial == g_vrCameraSerial && g_vrPatchEye == eye && g_vrPatchOffset == g_vrDebugEyeOffset && g_vrPatchAtInfinity == atInfinity)
         return g_vrPatchValid;
 
     g_vrPatchSerial = g_vrCameraSerial;
     g_vrPatchEye = eye;
     g_vrPatchOffset = g_vrDebugEyeOffset;
+    g_vrPatchAtInfinity = atInfinity;
     g_vrPatchValid = false;
+    g_vrPatchInverseValid = false;
+    g_vrScreenTransform[0] = 1.0;
+    g_vrScreenTransform[1] = 0.0;
+    g_vrScreenTransform[2] = 0.0;
+    g_vrScreenTransform[3] = 1.0;
+    g_vrScreenTransformIdentity = true;
 
     VRMatrix projection = VRProjectionToRowVectors(g_vrCamera.projection);
     VRMatrix inverseProjection;
@@ -983,10 +1171,284 @@ static bool UpdateVRPatch()
         eyeFromView.m[3][0] = -g_vrDebugEyeOffset;
     }
 
-    g_vrPatch = VRMatrixMultiply(VRMatrixMultiply(inverseProjection, eyeFromView), eyeProjection);
+    if (atInfinity)
+    {
+        eyeFromView.m[3][0] = 0.0;
+        eyeFromView.m[3][1] = 0.0;
+        eyeFromView.m[3][2] = 0.0;
+    }
+
+    g_vrPatch =VRMatrixMultiply(VRMatrixMultiply(inverseProjection, eyeFromView), eyeProjection);
+
+    if (IsVRReflectionCameraType(g_vrCameraType))
+    {
+        // A reflection camera is the main camera mirrored through the water's
+        // plane and turned upright, which mirrors its view's x axis: Vr = R * V * G,
+        // G the flip of x (the water's shaders read its picture flipped in x).
+        // Its projection is the main camera's. Each eye's is the eye's camera
+        // mirrored the same way: the clip positions of the mirrored world are
+        // the main camera's through S = P^-1 * G * P, so C_r = S^-1 * C * S.
+        VRMatrix flip = VRMatrixIdentity();
+        flip.m[0][0] = -1.0;
+
+        VRMatrix mirror = VRMatrixMultiply(VRMatrixMultiply(inverseProjection, flip), projection);
+        VRMatrix inverseMirror;
+
+        if (!VRMatrixInvert(mirror, inverseMirror))
+            return false;
+
+        g_vrPatch = VRMatrixMultiply(VRMatrixMultiply(inverseMirror, g_vrPatch), mirror);
+    }
+    else if (eye >= 0)
+    {
+        // Offsets on the screen: through the game's field of view to a direction,
+        // turned by the eye's roll against the camera (the camera's up in the
+        // eye's view), and through the eye's field of view back to the screen.
+        double upX = eyeFromView.m[1][0];
+        double upY = eyeFromView.m[1][1];
+        double length = std::sqrt(upX * upX + upY * upY);
+
+        if (length > 1e-9 && projection.m[0][0] != 0.0 && projection.m[1][1] != 0.0)
+        {
+            double cosine = upY / length;
+            double sine = -upX / length;
+            double x = eyeProjection.m[0][0];
+            double y = eyeProjection.m[1][1];
+
+            g_vrScreenTransform[0] = x * cosine / projection.m[0][0];
+            g_vrScreenTransform[1] = -x * sine / projection.m[1][1];
+            g_vrScreenTransform[2] = y * sine / projection.m[0][0];
+            g_vrScreenTransform[3] = y * cosine / projection.m[1][1];
+            g_vrScreenTransformIdentity = false;
+        }
+    }
+
+    g_vrPatchInverseValid = VRMatrixInvert(g_vrPatch, g_vrPatchInverse);
     g_vrPatchValid = true;
 
     return true;
+}
+
+// The lens flare is drawn while the sun is in the eye's view, as the game
+// draws it while the sun is on its screen (off it, its visibility test's quad
+// is off the screen too, and the glow is not drawn). The game decides by its
+// camera, which the head may face away from. The shader divides the sun's
+// point by its w itself and draws with w = 1: with the sun behind the eye,
+// the glow would be drawn mirrored in front of it, and with the sun nearly
+// square to the eye's direction, the glow and the test's black quad, shaped
+// as the sky there looks (SetVRSunVertexTransform), would cover the view.
+// The sun's clip position through the patch: its direction (g_MatW's
+// translation) through g_MatV's rotation and g_MatP, then C.
+static bool IsVRSunInEyeView(const VRShaderInfo& info, const uint32_t* constants)
+{
+    if (info.matW < 0 || info.matV < 0 || info.matP < 0 || !g_vrPatchValid)
+        return true;
+
+    double direction[3];
+    double view[4];
+
+    for (int k = 0; k < 3; k++)
+        direction[k] = LoadConstant(&constants[(info.matW + k) * 4 + 3]);
+
+    for (int k = 0; k < 3; k++)
+    {
+        view[k] = 0.0;
+
+        for (int j = 0; j < 3; j++)
+            view[k] += LoadConstant(&constants[(info.matV + k) * 4 + j]) * direction[j];
+    }
+
+    view[3] = 1.0;
+
+    double eyeClip[4] = {};
+
+    for (int i = 0; i < 4; i++)
+    {
+        double clip = 0.0;
+
+        for (int j = 0; j < 4; j++)
+            clip += LoadConstant(&constants[(info.matP + i) * 4 + j]) * view[j];
+
+        for (int k = 0; k < 4; k++)
+            eyeClip[k] += clip * g_vrPatch.m[i][k];
+    }
+
+    double w = eyeClip[3];
+    return w > 0.0 && std::abs(eyeClip[0]) <= w && std::abs(eyeClip[1]) <= w;
+}
+
+// The first two floats of each vertex of a quad the shader places on the
+// screen around a projected point, mapped for the eye (VRDrawDecision): the
+// shader's offset from the point is D * (x, y) + t in normalised device
+// coordinates, which the screen transform A maps; (x, y) becomes
+// D^-1 * A * D * (x, y) + D^-1 * (A - I) * t.
+static void SetVRVertexTransform(VRDrawDecision& decision, double scaleX, double scaleY, double offsetX, double offsetY)
+{
+    const double* a = g_vrScreenTransform;
+
+    if (g_vrScreenTransformIdentity || scaleX == 0.0 || scaleY == 0.0)
+        return;
+
+    decision.transformVertices = true;
+    decision.vertexTransform[0] = float(a[0]);
+    decision.vertexTransform[1] = float(a[1] * scaleY / scaleX);
+    decision.vertexTransform[2] = float(((a[0] - 1.0) * offsetX + a[1] * offsetY) / scaleX);
+    decision.vertexTransform[3] = float(a[2] * scaleX / scaleY);
+    decision.vertexTransform[4] = float(a[3]);
+    decision.vertexTransform[5] = float((a[2] * offsetX + (a[3] - 1.0) * offsetY) / scaleY);
+}
+
+// The lens flare's glow (and its visibility test's quad), for the eye: shaped
+// as the sky around the sun's direction s looks from the eye, as the game
+// lays it on its screen around the sun's point, so that it keeps its size and
+// shape and turns with the world in a field of view much wider than the
+// game's. The game's offset (x, y * W/H) in normalised device coordinates is,
+// at the screen's centre, the direction s + x / P00 * u + y * W/H / P11 * v,
+// with v the camera's up and u its right in the plane facing s, which the
+// eye's projection (the patch C at infinity) maps projectively to the eye's
+// normalised device coordinates. The shader adds the offsets to the sun's
+// point.
+static void SetVRSunVertexTransform(VRDrawDecision& decision, const VRShaderInfo& info, const uint32_t* constants, double aspect)
+{
+    if (!g_vrStereo || !g_vrPatchValid || info.matW < 0 || info.matV < 0 || info.matP < 0 || aspect <= 0.0)
+        return;
+
+    // The game's projection as its registers hold it (register k: clip component k).
+    double projection[4][4];
+
+    for (int k = 0; k < 4; k++)
+    {
+        for (int j = 0; j < 4; j++)
+            projection[k][j] = LoadConstant(&constants[(info.matP + k) * 4 + j]);
+    }
+
+    if (projection[0][0] == 0.0 || projection[1][1] == 0.0)
+        return;
+
+    // The sun's direction in the camera's view space.
+    double sun[3];
+
+    for (int k = 0; k < 3; k++)
+    {
+        sun[k] = 0.0;
+
+        for (int j = 0; j < 3; j++)
+            sun[k] += LoadConstant(&constants[(info.matV + k) * 4 + j]) * LoadConstant(&constants[(info.matW + j) * 4 + 3]);
+    }
+
+    double length = std::sqrt(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]);
+
+    if (length < 1e-9)
+        return;
+
+    for (double& value : sun)
+        value /= length;
+
+    auto cross = [](const double* a, const double* b, double* out)
+    {
+        out[0] = a[1] * b[2] - a[2] * b[1];
+        out[1] = a[2] * b[0] - a[0] * b[2];
+        out[2] = a[0] * b[1] - a[1] * b[0];
+    };
+
+    auto normalise = [](double* a)
+    {
+        double l = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+
+        if (l < 1e-6)
+            return false;
+
+        a[0] /= l;
+        a[1] /= l;
+        a[2] /= l;
+        return true;
+    };
+
+    // v: the camera's up in the plane facing the sun; u = s x v, its right.
+    // With the sun overhead, from the camera's right instead.
+    double up[3] = { -sun[1] * sun[0], 1.0 - sun[1] * sun[1], -sun[1] * sun[2] };
+    double right[3];
+
+    if (normalise(up))
+    {
+        cross(sun, up, right);
+    }
+    else
+    {
+        right[0] = 1.0 - sun[0] * sun[0];
+        right[1] = -sun[0] * sun[1];
+        right[2] = -sun[0] * sun[2];
+
+        if (!normalise(right))
+            return;
+
+        cross(right, sun, up);
+    }
+
+    // The points the offsets (1, 0), (0, 1) and (0, 0) stand for (the shader
+    // places the sun 1000 units away), as columns a, b and c.
+    double columns[3][4];
+
+    for (int k = 0; k < 3; k++)
+    {
+        columns[0][k] = 1000.0 * right[k] / projection[0][0];
+        columns[1][k] = 1000.0 * up[k] * aspect / projection[1][1];
+        columns[2][k] = 1000.0 * sun[k];
+    }
+
+    columns[0][3] = 0.0;
+    columns[1][3] = 0.0;
+    columns[2][3] = 1.0;
+
+    // The eye's clip x, y and w of each: sum_i C[i][k] * (register i . column).
+    double homography[3][3];
+    const int components[3] = { 0, 1, 3 };
+
+    for (int r = 0; r < 3; r++)
+    {
+        for (int c = 0; c < 3; c++)
+        {
+            double value = 0.0;
+
+            for (int i = 0; i < 4; i++)
+            {
+                double clip = 0.0;
+
+                for (int j = 0; j < 4; j++)
+                    clip += projection[i][j] * columns[c][j];
+
+                value += g_vrPatch.m[i][components[r]] * clip;
+            }
+
+            homography[r][c] = value;
+        }
+    }
+
+    double w = homography[2][2];
+
+    if (w <= 0.0)
+        return;
+
+    // Its linear part at the sun (the derivative of the eye's normalised device
+    // coordinates by the offsets, the sun's point taken off): the shader
+    // draws with w = 1, so the texture is spread flat on the screen, and the
+    // glow must stay a parallelogram centred on the sun, or its texture's
+    // centre (on the quad's diagonal) would leave the sun as the quad turned
+    // into a trapezoid towards the edges of the view, uncovering the test's
+    // black quad. y back to the game's units (its y * W/H).
+    double sunX = homography[0][2] / w;
+    double sunY = homography[1][2] / w;
+
+    decision.transformVertices = true;
+
+    for (int c = 0; c < 2; c++)
+    {
+        decision.vertexTransform[c] = float((homography[0][c] - sunX * homography[2][c]) / w);
+        decision.vertexTransform[3 + c] = float((homography[1][c] - sunY * homography[2][c]) / (w * aspect));
+    }
+
+    decision.vertexTransform[2] = 0.0f;
+    decision.vertexTransform[5] = 0.0f;
 }
 
 bool VRIsStereoFrame(VRViews& views)
@@ -1006,6 +1468,8 @@ void VRBeginReplay()
     g_vrPassDepth = 0;
     g_vrCameraValid = false;
     g_vrCameraType = UINT32_MAX;
+    g_vrEyeWorldDraws = 0;
+    g_vrEyeHudDraws = 0;
 }
 
 void VREndReplay()
@@ -1015,33 +1479,221 @@ void VREndReplay()
     g_vrFrameImmersive = true;
 }
 
-bool VROnDraw(const VRDrawState& state)
+static const char* GetVRShaderName(const GuestShader* shader)
+{
+    return shader != nullptr && shader->shaderCacheEntry != nullptr ? shader->shaderCacheEntry->filename : "?";
+}
+
+// The bounds of a DrawPrimitiveUP's positions (the first two floats of each
+// vertex: the CSD's are in the back buffer's pixels).
+static bool GetVRVertexBounds(const VRDrawState& state, float& minX, float& minY, float& maxX, float& maxY)
+{
+    if (state.vertices == nullptr || state.vertexCount == 0 || state.vertexStride < 8)
+        return false;
+
+    minX = minY = FLT_MAX;
+    maxX = maxY = -FLT_MAX;
+
+    for (uint32_t i = 0; i < state.vertexCount; i++)
+    {
+        const uint8_t* vertex = state.vertices + size_t(i) * state.vertexStride;
+        float x = *reinterpret_cast<const be<float>*>(vertex);
+        float y = *reinterpret_cast<const be<float>*>(vertex + 4);
+
+        minX = std::min(minX, x);
+        minY = std::min(minY, y);
+        maxX = std::max(maxX, x);
+        maxY = std::max(maxY, y);
+    }
+
+    return true;
+}
+
+// A fade (or a dimmed background): one untextured 2D quad covering the whole
+// screen. CSD's untextured draws (CPlatformMarathon::DrawNoTex) have positions
+// and colours only, 12 bytes a vertex. It stays over the whole view, in each
+// eye: over the panel only, the world would show around it.
+static bool IsVRFullViewOverlay(const VRDrawState& state, bool record)
+{
+    bool untextured = state.vertexStride == 12 || (state.pixelShader != nullptr && state.pixelShader->vr.parsed && !state.pixelShader->vr.sampled);
+    float minX, minY, maxX, maxY;
+
+    if (!untextured || state.renderTarget == nullptr || !GetVRVertexBounds(state, minX, minY, maxX, maxY))
+        return false;
+
+    float width = float(state.renderTarget->width);
+    float height = float(state.renderTarget->height);
+    bool overlay = state.vertexCount <= 6 && minX <= 2.0f && minY <= 2.0f && maxX >= width - 2.0f && maxY >= height - 2.0f;
+
+    // The largest one, for the log.
+    VRStatistics& s = g_vrStatistics;
+    float area = std::max(0.0f, std::min(maxX, width) - std::max(minX, 0.0f)) * std::max(0.0f, std::min(maxY, height) - std::max(minY, 0.0f));
+
+    if (record && Config::VRDiagnostics && area > s.untexturedArea)
+    {
+        const VRShaderInfo* info = state.vertexShader != nullptr && state.vertexShader->vr.parsed ? &state.vertexShader->vr : nullptr;
+        std::string dimensions = "-";
+
+        if (info != nullptr && info->rtDimensions >= 0)
+        {
+            const uint32_t* c = state.vertexShaderConstants + info->rtDimensions * 4;
+            dimensions = fmt::format("({:.4g} {:.4g} {:.4g} {:.4g})", LoadConstant(&c[0]), LoadConstant(&c[1]), LoadConstant(&c[2]), LoadConstant(&c[3]));
+        }
+
+        s.untexturedArea = area;
+        s.untextured = fmt::format("{} / {}, {} vertices of {} bytes, x {:.1f} to {:.1f}, y {:.1f} to {:.1f}, into {}x{}, g_RTDimensions {}: {}",
+            GetVRShaderName(state.vertexShader), GetVRShaderName(state.pixelShader), state.vertexCount, state.vertexStride,
+            minX, maxX, minY, maxY, state.renderTarget->width, state.renderTarget->height, dimensions, overlay ? "a fade over the whole view" : "on the panel");
+    }
+
+    return overlay;
+}
+
+// The HUD panel's route for a draw into the back buffer (see VRDrawRoute):
+// the 2D shader set goes on the panel, but for fades; anything else drawn over
+// the panel's HUD covers it too, but for the world's own draws (3D markers),
+// which the panel is over in the headset.
+static VRDrawRoute RouteVRHudDraw(const VRDrawState& state, bool twoD, bool worldDraw)
+{
+    VRStatistics& s = g_vrStatistics;
+    bool record = !g_vrReplaying;
+
+    if (!state.intoBackBuffer || !g_vrHudPanel || g_vrSplitScreenFrame)
+        return VRDrawRoute::Draw;
+
+    if (g_vrEyeWorldDraws == 0)
+    {
+        g_vrFrame2DBeforeWorld += record && twoD;
+        return VRDrawRoute::Draw;
+    }
+
+    bool overlay = twoD && IsVRFullViewOverlay(state, record);
+
+    if (twoD && !overlay)
+    {
+        g_vrEyeHudDraws++;
+        s.hudDraws += record;
+        return g_vrReplaying ? VRDrawRoute::Skip : VRDrawRoute::Hud;
+    }
+
+    if (!overlay && (g_vrEyeHudDraws == 0 || worldDraw))
+        return VRDrawRoute::Draw;
+
+    if (record)
+    {
+        if (overlay)
+        {
+            s.overlayDraws++;
+        }
+        else
+        {
+            s.coverDraws++;
+
+            if (Config::VRDiagnostics && s.covering.size() < 64)
+                s.covering[fmt::format("{} / {}", GetVRShaderName(state.vertexShader), GetVRShaderName(state.pixelShader))]++;
+        }
+    }
+
+    return g_vrReplaying ? VRDrawRoute::Draw : VRDrawRoute::DrawAndHud;
+}
+
+VRDrawRoute VROnImGui()
+{
+    if (!g_vrHudPanel || g_vrSplitScreenFrame || g_vrEyeWorldDraws == 0)
+        return VRDrawRoute::Draw;
+
+    if (g_vrReplaying)
+        return VRDrawRoute::Skip;
+
+    g_vrStatistics.hudImGuiFrames++;
+    return VRDrawRoute::Hud;
+}
+
+VRDrawDecision VROnDraw(const VRDrawState& state)
 {
     VRStatistics& s = g_vrStatistics;
     const VRShaderInfo* info = state.vertexShader != nullptr && state.vertexShader->vr.parsed ? &state.vertexShader->vr : nullptr;
     bool usesCamera = info != nullptr && info->UsesCamera();
-    bool twoD = (info != nullptr && info->twoD) || (state.pixelShader != nullptr && state.pixelShader->vr.twoD);
+
+    // The 2D set, but for its pixel shader under a vertex shader projecting
+    // through the camera (csd3D: CSD scenes placed in the world).
+    bool twoD = (info != nullptr && info->twoD) || (!usesCamera && state.pixelShader != nullptr && state.pixelShader->vr.twoD);
     bool perspective = usesCamera && IsVRPerspective(*info, state.vertexShaderConstants);
     bool inPass = g_vrPassDepth > 0;
 
     // The patch: perspective draws through a main camera, in its world pass
-    // or after it (the render state keeps the camera). In stereo, from the
-    // first one on, with the headset's views (the frame is flat without).
+    // or after it (the render state keeps the camera), and through the
+    // reflection cameras. In stereo, from the first one on, with the
+    // headset's views (the frame is flat without).
     bool patch = false;
+    bool perspectiveCamera = perspective && !twoD && g_vrCameraValid && g_vrCamera.projectionType == 0;
+    bool worldDraw = perspectiveCamera && IsVRMainCameraType(g_vrCameraType);
+    bool reflectionDraw = perspectiveCamera && IsVRReflectionCameraType(g_vrCameraType);
 
-    if (perspective && !twoD && g_vrCameraValid && IsVRMainCameraType(g_vrCameraType) && g_vrCamera.projectionType == 0)
+    if (worldDraw)
+        g_vrEyeWorldDraws++;
+
+    if (worldDraw || reflectionDraw)
     {
+        // The lens flare places the sun 10 m (its glow) or 1 km (its
+        // visibility test) away in its direction: at infinity for the eyes,
+        // or the glow would slide off the test's quad, drawn black. The sky
+        // too, or its sun would slide off the glow.
+        bool atInfinity = info->lensFlare || IsVRSkyCameraType(g_vrCameraType);
+
         if (g_vrStereo)
-            patch = !g_vrSplitScreenFrame && LatchVRViews() && UpdateVRPatch();
+            patch = !g_vrSplitScreenFrame && LatchVRViews() && UpdateVRPatch(atInfinity);
         else if (g_vrDebugEyeOffset != 0.0f)
-            patch = UpdateVRPatch();
+            patch = UpdateVRPatch(atInfinity);
     }
 
     if (patch)
         g_vrPatchShader = info;
 
+    VRDrawDecision decision;
+    decision.patch = patch;
+    decision.route = RouteVRHudDraw(state, twoD, worldDraw);
+
+    // Quads placed on the screen around a projected point: the patch moves the
+    // point into the eye's view; their offsets from it turn with the eye
+    // (SetVRVertexTransform), or, for the sun's glow, are laid on the sky
+    // (SetVRSunVertexTransform). The lens flare's elements but the glow at
+    // the sun are a camera's, which a head does not have: skipped.
+    if (patch && worldDraw && state.vertices != nullptr && (info->lensFlare || info->balloonIcon || info->csd3D))
+    {
+        float width = 0.0f;
+        float height = 0.0f;
+
+        if (info->rtDimensions >= 0)
+        {
+            const uint32_t* dimensions = state.vertexShaderConstants + info->rtDimensions * 4;
+            width = LoadConstant(&dimensions[0]);
+            height = LoadConstant(&dimensions[1]);
+        }
+
+        if (info->lensFlare)
+        {
+            // Its position along the line from the sun through the screen's
+            // centre (1 at the sun): the third texture coordinate (+0x24).
+            float along = state.vertexStride >= 0x28 ? float(*reinterpret_cast<const be<float>*>(state.vertices + 0x24)) : 1.0f;
+
+            if (std::abs(along - 1.0f) > 0.01f || !IsVRSunInEyeView(*info, state.vertexShaderConstants))
+                decision.route = VRDrawRoute::Skip;
+            else if (height > 0.0f)
+                SetVRSunVertexTransform(decision, *info, state.vertexShaderConstants, width / height);
+        }
+        else if (info->balloonIcon)
+        {
+            SetVRVertexTransform(decision, 15.0, 30.0, 0.0, 0.0);
+        }
+        else if (width > 0.0f && height > 0.0f)
+        {
+            SetVRVertexTransform(decision, 2.0 / width, -2.0 / height, -1.0, 1.0);
+        }
+    }
+
     if (g_vrReplaying)
-        return patch;
+        return decision;
 
     g_vrStereoPatchedDraws += patch && g_vrStereo;
 
@@ -1064,10 +1716,86 @@ bool VROnDraw(const VRDrawState& state)
     }
 
     if (!Config::VRDiagnostics)
-        return patch;
+        return decision;
 
     // The frame's passes, for the detailed log.
     const char* target = GetVRResourceName(state.renderTarget);
+
+    // The draws whose look depends on the camera beyond its matrices.
+    {
+        const char* vertexShaderName = GetVRShaderName(state.vertexShader);
+        const char* pixelShaderName = GetVRShaderName(state.pixelShader);
+        const char* cameraType = inPass ? GetVRCameraTypeName(g_vrPassCameraIndex) :
+            (g_vrCameraType != UINT32_MAX ? GetVRCameraTypeName(g_vrCameraType) : "-");
+
+        if (usesCamera && state.textures != nullptr && s.sampling.size() < 256)
+        {
+            std::string read;
+
+            for (int i = 0; i < 16; i++)
+            {
+                const GuestTexture* texture = state.textures[i];
+
+                if (texture != nullptr && texture->vrName[0] != '\0')
+                    read += fmt::format(" s{}={}", i, texture->vrName);
+            }
+
+            if (!read.empty())
+                s.sampling[fmt::format("{} / {} | {}{} | into {}:{}", vertexShaderName, pixelShaderName, cameraType, inPass ? "" : " (held)", target, read)]++;
+        }
+
+        if (strstr(vertexShaderName, "lensflare") != nullptr || strstr(vertexShaderName, "balloonicon") != nullptr)
+        {
+            std::string key = fmt::format("{} / {} | {}{} | into {} | {}{}", vertexShaderName, pixelShaderName, cameraType, inPass ? "" : " (held)",
+                target, perspective ? "perspective" : "not perspective", patch ? ", patched" : "");
+
+            // The lens flare's elements are a draw each: the first vertex of the
+            // first 8 draws; the balloon icon's first 4 vertices.
+            bool lensFlare = strstr(vertexShaderName, "lensflare") != nullptr;
+            uint32_t drawIndex = s.watched[key]++;
+
+            if (drawIndex == 0 || (lensFlare && drawIndex < 8))
+            {
+                std::string sample = drawIndex != 0 ? s.watchedSample[key] + " |" : std::string();
+                sample += state.vertices != nullptr ? fmt::format(" UP, {} vertices of {} bytes:", state.vertexCount, state.vertexStride) : std::string(" vertex buffer");
+
+                for (uint32_t v = 0; state.vertices != nullptr && v < std::min(state.vertexCount, lensFlare ? 1u : 4u); v++)
+                {
+                    sample += " (";
+
+                    for (uint32_t f = 0; f < state.vertexStride / 4 && f < 16; f++)
+                    {
+                        uint32_t bits = *reinterpret_cast<const be<uint32_t>*>(state.vertices + size_t(v) * state.vertexStride + f * 4);
+                        float value;
+                        memcpy(&value, &bits, sizeof(value));
+                        sample += std::isfinite(value) && (value == 0.0f || std::abs(value) > 1e-20f) ? fmt::format("{}{:.4g}", f ? " " : "", value) : fmt::format("{}#{:08X}", f ? " " : "", bits);
+                    }
+
+                    sample += ")";
+                }
+
+                auto column = [&](int16_t reg)
+                    {
+                        const uint32_t* c = state.vertexShaderConstants + reg * 4;
+                        return fmt::format("({:.4g} {:.4g} {:.4g} {:.4g})", LoadConstant(&c[3]), LoadConstant(&c[7]), LoadConstant(&c[11]), LoadConstant(&c[15]));
+                    };
+
+                if (info != nullptr && info->matW >= 0 && drawIndex == 0)
+                    sample += fmt::format("; g_MatW .w {}", column(info->matW));
+
+                if (info != nullptr && info->matWVP >= 0)
+                    sample += fmt::format("; g_MatWVP .w {}", column(info->matWVP));
+
+                if (info != nullptr && info->rtDimensions >= 0 && drawIndex == 0)
+                {
+                    const uint32_t* c = state.vertexShaderConstants + info->rtDimensions * 4;
+                    sample += fmt::format("; g_RTDimensions ({:.4g} {:.4g} {:.4g} {:.4g})", LoadConstant(&c[0]), LoadConstant(&c[1]), LoadConstant(&c[2]), LoadConstant(&c[3]));
+                }
+
+                s.watchedSample[key] = sample;
+            }
+        }
+    }
 
     if (g_vrNewPass || g_vrFramePasses.empty() || g_vrFramePasses.back().target != target)
     {
@@ -1088,7 +1816,7 @@ bool VROnDraw(const VRDrawState& state)
     }
 
     if (g_vrFramePasses.empty() || g_vrFramePasses.size() >= 512)
-        return patch;
+        return decision;
 
     VRPassLog& pass = g_vrFramePasses.back();
     pass.draws++;
@@ -1096,6 +1824,8 @@ bool VROnDraw(const VRDrawState& state)
     pass.perspectiveDraws += perspective;
     pass.twoDDraws += twoD;
     pass.patchedDraws += patch;
+    pass.hudDraws += decision.route == VRDrawRoute::Hud;
+    pass.coverDraws += decision.route == VRDrawRoute::DrawAndHud;
 
     if (pass.camera.empty() && g_vrCameraValid)
         pass.camera = g_vrCamera.name;
@@ -1129,7 +1859,7 @@ bool VROnDraw(const VRDrawState& state)
         }
     }
 
-    return patch;
+    return decision;
 }
 
 void VRPatchVertexConstants(uint32_t* constants)
@@ -1166,5 +1896,24 @@ void VRPatchVertexConstants(uint32_t* constants)
                 StoreConstant(&constants[(reg + k) * 4 + j], float(value));
             }
         }
+    }
+}
+
+void VRPatchClipPlane(float* plane)
+{
+    if (!g_vrPatchValid || !g_vrPatchInverseValid)
+        return;
+
+    // The plane is a column the clip positions are dotted with: p * q = (p * C) * (C^-1 * q).
+    double source[4] = { plane[0], plane[1], plane[2], plane[3] };
+
+    for (int i = 0; i < 4; i++)
+    {
+        double value = 0.0;
+
+        for (int j = 0; j < 4; j++)
+            value += g_vrPatchInverse.m[i][j] * source[j];
+
+        plane[i] = float(value);
     }
 }

@@ -58,6 +58,11 @@ struct VRFrameResult
 
     // The views the eyes were rendered with (immersive frames).
     VRViews views;
+
+    // Immersive frames: the screen image holds the HUD panel (the game's 2D
+    // and menus, premultiplied by their coverage, in the screen's shape), shown
+    // over the eyes in front of the game camera.
+    bool hud = false;
 };
 
 // OpenXR integration.

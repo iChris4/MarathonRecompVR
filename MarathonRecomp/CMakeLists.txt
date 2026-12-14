@@ -575,6 +575,7 @@ compile_pixel_shader(resolve_msaa_depth_8x)
 # VR host shaders. D3D12 and SPIR-V only: they have no Metal versions.
 if (MARATHON_RECOMP_OPENXR)
     compile_pixel_shader(xr_blit_ps)
+    compile_pixel_shader(xr_hud_ps)
     compile_pixel_shader(xr_output_ps)
 endif()
 

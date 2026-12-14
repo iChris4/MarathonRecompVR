@@ -61,4 +61,27 @@ namespace os::logger
 
     void Init();
     void Log(const std::string_view str, ELogType type = ELogType::Info, const char* func = nullptr);
+
+    // A file the log is also written to, if open (OpenFile).
+    inline FILE* g_file;
+
+    // Writes the log to the file at path too, from now on ([VR] VRDiagnostics).
+    inline void OpenFile(const std::filesystem::path& path)
+    {
+        if (g_file == nullptr)
+            g_file = fopen(path.string().c_str(), "w");
+    }
+
+    inline void LogToFile(const std::string_view str, const char* func)
+    {
+        if (g_file == nullptr)
+            return;
+
+        if (func)
+            fmt::println(g_file, "[{}] {}", func, str);
+        else
+            fmt::println(g_file, "{}", str);
+
+        fflush(g_file);
+    }
 }
