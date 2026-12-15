@@ -397,8 +397,8 @@ Still to do in Phase 5: the other per-eye effects (bloom and luminance history, 
 **Phase 6** (comfort settings and the options tab) is committed and confirmed in the headset:
 - the VR tab in the options menu and its settings, including the horizon lock (`VRLockRoll`, `VRLockPitch`);
 - 60 fps held in Soleanna and its town missions;
-- it builds with the option on and off, and the flat title screen is unchanged;
-- not yet exercised: changing the headset resolution live (no `[VR] Rendering at` line in the test's log).
+- the headset resolution changes live (`[VR] Rendering at 1208x1014 per eye (scale 0.30)`, then 5034x4224 at 1.25), with 3–5 headset frames without a picture at each change;
+- it builds with the option on and off, and the flat title screen is unchanged.
 
 Next phase:
 - **Phase 7:** Vulkan.
