@@ -1525,6 +1525,14 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     if (VR::IsActive())
         HID::AttachVRGamepad();
 
+    // Single-pass stereo (to come) needs vertex shaders that pick the layer and
+    // the viewport they draw into.
+    if (VR::IsActive() || Config::VRDiagnostics)
+    {
+        LOGFN("[VR] Vertex shaders {} choose the render target layer and viewport (for single-pass stereo).",
+            g_capabilities.vertexShaderLayerAndViewport ? "can" : "cannot");
+    }
+
     if (g_backend == Backend::D3D12)
     {
         g_discardCommandList = g_queue->createCommandList();

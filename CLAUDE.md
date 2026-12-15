@@ -155,7 +155,15 @@ There are three ways to hook:
 **Render commands.**
 - Render commands are `std::variant` structs (`gpu/render_command.h`, namespace `RenderCommands`).
 - The game thread enqueues them into `g_renderQueue`, and the render thread dispatches them to `ProcRenderCommand(const RenderCommands::X&)` through `std::visit`.
-- The RHI is **plume** (`thirdparty/plume`): renderbag's `230c502` plus one commit, on the `marathon-openxr` branch of the `iChris4/plume` fork. That commit lets the game add Vulkan extensions (`VulkanAdditionalInstanceExtensions`, `VulkanAdditionalDeviceExtensions`), for OpenXR.
+- The RHI is **plume** (`thirdparty/plume`): renderbag's `230c502` plus a few commits, on the `marathon-openxr` branch of the `iChris4/plume` fork:
+  - `e431281` lets the game add Vulkan extensions (`VulkanAdditionalInstanceExtensions`, `VulkanAdditionalDeviceExtensions`), for OpenXR;
+  - the next ones, from UnleashedRecompVR's plume, prepare single-pass stereo:
+    - `RenderDeviceCapabilities::vertexShaderLayerAndViewport`;
+    - `RenderTextureViewDimension::TEXTURE_2D_ARRAY`, an array view even of one layer, which Metal maps too;
+    - `RenderGraphicsPipelineDesc::viewportCount`;
+    - Vulkan framebuffers with every layer of their attachments, and clears that cover them;
+    - whole-texture copies (Vulkan) and resolves (both APIs) over every layer both textures have.
+  - Every texture desc must set `arraySize`: its default is 0, which copies and resolves nothing.
 
 **Shader constants.**
 - The guest writes them through `BeginShaderConstantF4` (`sub_825466E8`).
@@ -469,6 +477,11 @@ Nothing is the limit: the headset paces the game.
 - Every copy keeps its layers.
 
 The only flag is a harmless one. The orthographic `radermap` pass draws the radar into the MSAA HDR surface, which is copied into the 983×983 `radermap` texture (1 layer). Both layers would hold the same radar, so copying layer 0 loses nothing.
+
+**Phase 1** (plume's layered rendering, the commits above) is committed:
+- `[VR] Vertex shaders can/cannot choose the render target layer and viewport` is logged at device creation, in VR or with `VRDiagnostics`. Both APIs can on this machine's GPU;
+- it builds with the option on and off, and the flat menus look unchanged on D3D12 and on Vulkan, at 60 fps;
+- the headset check is still to come.
 
 ### Workflow
 Each phase ends with these steps:
