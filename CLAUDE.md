@@ -489,7 +489,7 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
 - `[VR] Vertex shaders can/cannot choose the render target layer and viewport` is logged at device creation, in VR or with `VRDiagnostics`. Both APIs can on this machine's GPU;
 - it builds with the option on and off, and the flat menus look unchanged on D3D12 and on Vulkan, at 60 fps.
 
-**Phase 2** (the stereo shader variants) is in progress.
+**Phase 2** (the stereo shader variants) is committed and confirmed in the headset.
 
 - **XenosRecomp:**
   - it comes from `iChris4/XenosRecomp`, branch `marathon-vr-single-pass`, on sonicnext-dev's `e49dd44`;
@@ -528,10 +528,10 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
 
   `GuestBaseTexture::viewDimension` keeps the logical dimension, for binding and framebuffers.
 - **Cost:** OpenXR builds compile all 914 game shaders twice. The stereo caches are 1.2 MB (DXIL) and 1.0 MB (SPIR-V) compressed, about as much as the plain ones.
-- **Checks so far:**
+- **Checks:**
   - it builds with the option on and off;
   - the flat title screen is unchanged on D3D12 and on Vulkan, with and without `VRDebugSinglePass`, at 60 fps;
-  - the headset check is still to come.
+  - in the headset, with `VRDebugSinglePass` over replay, the stages look unchanged on D3D12 and on Vulkan, drawn per eye at 60 fps.
 
 ### Workflow
 Each phase ends with these steps:
