@@ -26,6 +26,7 @@ enum class OptionsMenuCategory
     Input,
     Audio,
     Video,
+    VR,
     Debug,
     Count
 };

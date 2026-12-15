@@ -893,6 +893,106 @@ CONFIG_DEFINE_ENUM_LOCALE(EUIAlignmentMode)
     }
 };
 
+CONFIG_DEFINE_LOCALE(VRRenderScale)
+{
+    { ELanguage::English,  { "Headset Resolution", "Adjust the resolution the game is drawn at for each eye, relative to what the headset recommends." } },
+    { ELanguage::Japanese, { "ヘッドセット解像度", "ヘッドセットの推奨解像度に対する片目ごとの描画解像度を調整できます" } },
+    { ELanguage::German,   { "Headset-Auflösung", "Passe die Auflösung an, mit der das Spiel für jedes Auge dargestellt wird, relativ zur Empfehlung des Headsets." } },
+    { ELanguage::French,   { "Résolution du casque", "Modifie la résolution de rendu de chaque œil, par rapport à celle recommandée par le casque." } },
+    { ELanguage::Spanish,  { "Resolución del visor", "Ajusta la resolución con la que se dibuja el juego para cada ojo, respecto a la recomendada por el visor." } },
+    { ELanguage::Italian,  { "Risoluzione del visore", "Regola la risoluzione con cui il gioco viene disegnato per ciascun occhio, rispetto a quella consigliata dal visore." } }
+};
+
+CONFIG_DEFINE_LOCALE(VRWorldScale)
+{
+    { ELanguage::English,  { "World Scale", "Adjust how large the world feels. Higher values make it look smaller." } },
+    { ELanguage::Japanese, { "ワールドスケール", "世界の大きさの感じ方を調整できます　値を上げると世界が小さく見えます" } },
+    { ELanguage::German,   { "Weltmaßstab", "Passe an, wie groß sich die Welt anfühlt. Höhere Werte lassen sie kleiner wirken." } },
+    { ELanguage::French,   { "Échelle du monde", "Modifie la taille ressentie du monde. Une valeur plus élevée le fait paraître plus petit." } },
+    { ELanguage::Spanish,  { "Escala del mundo", "Ajusta lo grande que se siente el mundo. Los valores más altos lo hacen parecer más pequeño." } },
+    { ELanguage::Italian,  { "Scala del mondo", "Regola quanto appare grande il mondo. Valori più alti lo fanno sembrare più piccolo." } }
+};
+
+CONFIG_DEFINE_LOCALE(VRHudDistance)
+{
+    { ELanguage::English,  { "HUD Distance", "Adjust how far away the HUD panel floats." } },
+    { ELanguage::Japanese, { "HUDの距離", "HUDパネルの表示距離を調整できます" } },
+    { ELanguage::German,   { "HUD-Entfernung", "Passe an, wie weit entfernt die HUD-Tafel schwebt." } },
+    { ELanguage::French,   { "Distance de l'interface", "Modifie la distance à laquelle flotte le panneau de l'interface." } },
+    { ELanguage::Spanish,  { "Distancia de la interfaz", "Ajusta a qué distancia flota el panel de la interfaz." } },
+    { ELanguage::Italian,  { "Distanza interfaccia", "Regola la distanza a cui fluttua il pannello dell'interfaccia." } }
+};
+
+CONFIG_DEFINE_LOCALE(VRHudWidth)
+{
+    { ELanguage::English,  { "HUD Size", "Adjust the width of the HUD panel." } },
+    { ELanguage::Japanese, { "HUDの大きさ", "HUDパネルの幅を調整できます" } },
+    { ELanguage::German,   { "HUD-Größe", "Passe die Breite der HUD-Tafel an." } },
+    { ELanguage::French,   { "Taille de l'interface", "Modifie la largeur du panneau de l'interface." } },
+    { ELanguage::Spanish,  { "Tamaño de la interfaz", "Ajusta el ancho del panel de la interfaz." } },
+    { ELanguage::Italian,  { "Dimensione interfaccia", "Regola la larghezza del pannello dell'interfaccia." } }
+};
+
+CONFIG_DEFINE_LOCALE(VRScreenDistance)
+{
+    { ELanguage::English,  { "Screen Distance", "Adjust how far away the floating screen for menus, loading screens, movies and cutscenes is placed." } },
+    { ELanguage::Japanese, { "スクリーンの距離", "メニュー、ロード画面、ムービー、カットシーンを映すスクリーンの距離を調整できます" } },
+    { ELanguage::German,   { "Bildschirmentfernung", "Passe an, wie weit entfernt der schwebende Bildschirm für Menüs, Ladebildschirme, Videos und Zwischensequenzen steht." } },
+    { ELanguage::French,   { "Distance de l'écran", "Modifie la distance de l'écran flottant utilisé pour les menus, les chargements, les vidéos et les cinématiques." } },
+    { ELanguage::Spanish,  { "Distancia de la pantalla", "Ajusta a qué distancia se coloca la pantalla flotante de los menús, las pantallas de carga, los vídeos y las cinemáticas." } },
+    { ELanguage::Italian,  { "Distanza schermo", "Regola la distanza dello schermo fluttuante usato per menu, caricamenti, filmati e scene d'intermezzo." } }
+};
+
+CONFIG_DEFINE_LOCALE(VRScreenWidth)
+{
+    { ELanguage::English,  { "Screen Size", "Adjust the width of the floating screen." } },
+    { ELanguage::Japanese, { "スクリーンの大きさ", "スクリーンの幅を調整できます" } },
+    { ELanguage::German,   { "Bildschirmgröße", "Passe die Breite des schwebenden Bildschirms an." } },
+    { ELanguage::French,   { "Taille de l'écran", "Modifie la largeur de l'écran flottant." } },
+    { ELanguage::Spanish,  { "Tamaño de la pantalla", "Ajusta el ancho de la pantalla flotante." } },
+    { ELanguage::Italian,  { "Dimensione schermo", "Regola la larghezza dello schermo fluttuante." } }
+};
+
+CONFIG_DEFINE_LOCALE(VRLockRoll)
+{
+    { ELanguage::English,  { "Level Horizon", "Keep the horizon level when the camera tilts sideways. Only your head tilts the view." } },
+    { ELanguage::Japanese, { "水平線の固定", "カメラが横に傾いても水平線を水平に保ちます" } },
+    { ELanguage::German,   { "Horizont ausrichten", "Hält den Horizont gerade, wenn die Kamera seitlich kippt. Nur dein Kopf neigt die Ansicht." } },
+    { ELanguage::French,   { "Horizon stable", "Garde l'horizon droit quand la caméra s'incline sur le côté. Seule votre tête incline la vue." } },
+    { ELanguage::Spanish,  { "Horizonte nivelado", "Mantiene el horizonte nivelado cuando la cámara se inclina hacia un lado. Solo tu cabeza inclina la vista." } },
+    { ELanguage::Italian,  { "Orizzonte livellato", "Mantiene l'orizzonte dritto quando la telecamera si inclina di lato. Solo la tua testa inclina la visuale." } }
+};
+
+CONFIG_DEFINE_LOCALE(VRLockPitch)
+{
+    { ELanguage::English,  { "Lock Camera Pitch", "Keep the camera from looking up or down. Look up and down with your head instead." } },
+    { ELanguage::Japanese, { "カメラの上下固定", "カメラが上下を向かないようにします　頭を動かして上下を見ます" } },
+    { ELanguage::German,   { "Kameraneigung sperren", "Verhindert, dass die Kamera nach oben oder unten schaut. Schaue stattdessen mit dem Kopf nach oben oder unten." } },
+    { ELanguage::French,   { "Bloquer l'inclinaison", "Empêche la caméra de regarder vers le haut ou le bas. Regardez plutôt avec votre tête." } },
+    { ELanguage::Spanish,  { "Bloquear inclinación", "Evita que la cámara mire hacia arriba o hacia abajo. Mira arriba y abajo con la cabeza." } },
+    { ELanguage::Italian,  { "Blocca inclinazione", "Impedisce alla telecamera di guardare in alto o in basso. Guarda in alto e in basso con la testa." } }
+};
+
+CONFIG_DEFINE_LOCALE(VRCullingFieldOfView)
+{
+    { ELanguage::English,  { "Culling Field of View", "Adjust how wide the game looks around its camera when deciding what to draw. Higher values keep objects from popping in at the edges of your view, but make the game draw more." } },
+    { ELanguage::Japanese, { "描画範囲", "描画するオブジェクトを判定する視野角を調整できます　値を上げると視界の端でオブジェクトが急に現れにくくなりますが、描画の負荷が増えます" } },
+    { ELanguage::German,   { "Sichtfeld fürs Zeichnen", "Passe an, wie weit das Spiel um die Kamera herum schaut, um zu entscheiden, was gezeichnet wird. Höhere Werte verhindern, dass Objekte am Rand deiner Sicht auftauchen, lassen das Spiel aber mehr zeichnen." } },
+    { ELanguage::French,   { "Champ d'affichage", "Modifie l'angle dans lequel le jeu affiche les objets autour de sa caméra. Une valeur plus élevée évite que des objets apparaissent soudainement au bord de votre vue, mais le jeu en affiche davantage." } },
+    { ELanguage::Spanish,  { "Campo de dibujado", "Ajusta la amplitud con la que el juego decide qué dibujar alrededor de su cámara. Los valores altos evitan que aparezcan objetos de golpe en los bordes de tu vista, pero el juego dibuja más." } },
+    { ELanguage::Italian,  { "Campo di disegno", "Regola l'ampiezza con cui il gioco decide cosa disegnare attorno alla telecamera. Valori più alti evitano che gli oggetti compaiano all'improvviso ai bordi della visuale, ma il gioco disegna di più." } }
+};
+
+CONFIG_DEFINE_LOCALE(VRCutsceneScreen)
+{
+    { ELanguage::English,  { "Cutscenes on Screen", "Play cutscenes on the floating screen instead of around you. Movies always play on it." } },
+    { ELanguage::Japanese, { "スクリーンで再生", "カットシーンを周囲ではなくスクリーンで再生します　ムービーは常にスクリーンで再生されます" } },
+    { ELanguage::German,   { "Sequenzen auf Bildschirm", "Spielt Zwischensequenzen auf dem schwebenden Bildschirm statt um dich herum ab. Videos laufen immer darauf." } },
+    { ELanguage::French,   { "Cinématiques sur écran", "Affiche les cinématiques sur l'écran flottant plutôt qu'autour de vous. Les vidéos y sont toujours affichées." } },
+    { ELanguage::Spanish,  { "Cinemáticas en pantalla", "Reproduce las cinemáticas en la pantalla flotante en lugar de a tu alrededor. Los vídeos siempre se reproducen en ella." } },
+    { ELanguage::Italian,  { "Intermezzi su schermo", "Riproduce le scene d'intermezzo sullo schermo fluttuante invece che attorno a te. I filmati vengono sempre riprodotti lì." } }
+};
+
 CONFIG_DEFINE_LOCALE(AlwaysUnlockedDebugSettings)
 {
     { ELanguage::English, { "Always Unlocked Debug Settings", "Always unlocks the debug settings without having to enter the title code." } }

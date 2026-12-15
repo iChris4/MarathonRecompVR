@@ -2831,6 +2831,20 @@ void Video::Present()
     g_triangleFanIndexData.reset();
     g_quadIndexData.reset();
 
+    // VR: a new headset resolution ([VR] VRRenderScale) replaces the headset's
+    // images once the GPU is done with the old ones, and the game's screen
+    // follows its pixel count.
+    if (VR::IsActive() && VR::IsRenderScalePending())
+    {
+        WaitForGPU();
+
+        if (VR::ApplyRenderScale())
+        {
+            s_needsResize = true;
+            ComputeViewportDimensions();
+        }
+    }
+
     CheckSwapChain();
 
     // Resizing is deferred on loading screens.
@@ -5093,6 +5107,10 @@ static HostThread g_renderThread("Render Thread", []
 
 void VideoConfigValueChangedCallback(const IConfigDef* config)
 {
+    // VR: the headset images are replaced between frames (see Video::Present).
+    if (config == &Config::VRRenderScale)
+        VR::SetRenderScale(Config::VRRenderScale);
+
     // Config options that require internal resolution resize
     Video::s_needsResize |=
         config == &Config::AspectRatio ||

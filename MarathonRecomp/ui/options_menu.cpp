@@ -57,6 +57,7 @@ static std::string& GetCategoryName(OptionsMenuCategory category)
         case OptionsMenuCategory::Input: return Localise("Options_Category_Input");
         case OptionsMenuCategory::Audio: return Localise("Options_Category_Audio");
         case OptionsMenuCategory::Video: return Localise("Options_Category_Video");
+        case OptionsMenuCategory::VR: return Localise("Options_Category_VR");
         case OptionsMenuCategory::Debug: return Localise("Options_Category_Debug");
     }
 
@@ -71,10 +72,30 @@ static std::string& GetCategoryDescription(OptionsMenuCategory category)
         case OptionsMenuCategory::Input: return Localise("Options_Desc_Category_Input");
         case OptionsMenuCategory::Audio: return Localise("Options_Desc_Category_Audio");
         case OptionsMenuCategory::Video: return Localise("Options_Desc_Category_Video");
+        case OptionsMenuCategory::VR: return Localise("Options_Desc_Category_VR");
         case OptionsMenuCategory::Debug: return Localise("Options_Desc_Category_Debug");
     }
 
     return g_localeMissing;
+}
+
+static bool IsCategoryVisible(OptionsMenuCategory category)
+{
+    switch (category)
+    {
+        // VR: only in builds with OpenXR support.
+        case OptionsMenuCategory::VR:
+#ifdef MARATHON_RECOMP_OPENXR
+            return true;
+#else
+            return false;
+#endif
+
+        case OptionsMenuCategory::Debug:
+            return OptionsMenu::s_isDebugUnlocked;
+    }
+
+    return true;
 }
 
 static void ResetCategorySelection()
@@ -181,14 +202,16 @@ static void DrawCategories(ImVec2 min, ImVec2 max)
         OptionsMenu::s_commonMenu.SetDescription(GetCategoryDescription((OptionsMenuCategory)g_categoryIndex));
     }
 
+    size_t row = 0;
+
     for (size_t i = 0; i < (size_t)OptionsMenuCategory::Count; i++)
     {
-        // Don't show debug category if locked.
-        if (!OptionsMenu::s_isDebugUnlocked && (OptionsMenuCategory)i == OptionsMenuCategory::Debug)
+        // Don't show hidden categories (debug while locked, VR without OpenXR).
+        if (!IsCategoryVisible((OptionsMenuCategory)i))
             continue;
 
         auto isCurrent = i == g_categoryIndex;
-        auto categoryOffsetY = Scale(48, true) * i;
+        auto categoryOffsetY = Scale(48, true) * row++;
 
         ImVec2 categoryMin = { min.x + Scale(42, true), min.y + Scale(147, true) + categoryOffsetY };
         ImVec2 categoryMax = { categoryMin.x + categoryWidth, categoryMin.y + categoryHeight };
@@ -664,10 +687,17 @@ static void DrawOption
                         }
                         else
                         {
+                            // VR: the world scale is in game units per metre, shown as a percentage.
+                            auto stepsPerUnit = (void*)config == (void*)&Config::VRWorldScale ? 1.0f : 100.0f;
+
                             if (decrement)
-                                config->Value -= 0.01f;
+                                config->Value -= 1.0f / stepsPerUnit;
                             else if (increment)
-                                config->Value += 0.01f;
+                                config->Value += 1.0f / stepsPerUnit;
+
+                            // Kept on the steps, so that it is saved as shown (1.5, not 1.4999999).
+                            if (decrement || increment)
+                                config->Value = std::round(config->Value * stepsPerUnit) / stepsPerUnit;
                         }
 
                         if (fastIncrement)
@@ -720,7 +750,16 @@ static void DrawOption
 
     if constexpr (std::is_same_v<T, float>)
     {
-        valueText = fmt::format("{}%", int(round(config->Value * 100.0f)));
+        // VR: distances and sizes in metres, the world scale as a percentage of 100 units per metre.
+        auto isMetres = (void*)config == (void*)&Config::VRHudDistance || (void*)config == (void*)&Config::VRHudWidth ||
+            (void*)config == (void*)&Config::VRScreenDistance || (void*)config == (void*)&Config::VRScreenWidth;
+
+        if (isMetres)
+            valueText = fmt::format("{:.2f} m", config->Value);
+        else if ((void*)config == (void*)&Config::VRWorldScale)
+            valueText = fmt::format("{}%", int(round(config->Value)));
+        else
+            valueText = fmt::format("{}%", int(round(config->Value * 100.0f)));
     }
     else if constexpr (std::is_same_v<T, int32_t>)
     {
@@ -756,6 +795,10 @@ static void DrawOption
         {
             valueText = fmt::format("{}", config->Value + 1);
             isValueCentred = true;
+        }
+        else if (config == &Config::VRCullingFieldOfView)
+        {
+            valueText = fmt::format("{}\u00B0", config->Value);
         }
         else
         {
@@ -875,6 +918,19 @@ static void DrawOptions(ImVec2 min, ImVec2 max)
 
             break;
         }
+
+        case OptionsMenuCategory::VR:
+            DrawOption(rowCount++, &Config::VRRenderScale, true, nullptr, 0.3f, 1.0f, 1.5f);
+            DrawOption(rowCount++, &Config::VRWorldScale, true, nullptr, 25.0f, 100.0f, 400.0f);
+            DrawOption(rowCount++, &Config::VRHudDistance, true, nullptr, 0.5f, 1.5f, 5.0f);
+            DrawOption(rowCount++, &Config::VRHudWidth, true, nullptr, 0.4f, 1.4f, 4.0f);
+            DrawOption(rowCount++, &Config::VRScreenDistance, true, nullptr, 0.5f, 2.5f, 10.0f);
+            DrawOption(rowCount++, &Config::VRScreenWidth, true, nullptr, 0.5f, 3.0f, 10.0f);
+            DrawOption(rowCount++, &Config::VRLockRoll, true);
+            DrawOption(rowCount++, &Config::VRLockPitch, true);
+            DrawOption(rowCount++, &Config::VRCullingFieldOfView, true, nullptr, 60, 110, 170);
+            DrawOption(rowCount++, &Config::VRCutsceneScreen, true);
+            break;
 
         case OptionsMenuCategory::Debug:
         {
@@ -1136,14 +1192,25 @@ void OptionsMenu::Draw()
     {
         case OptionsMenuFlowState::CategoryCursor:
         {
-            auto categoryCount = (int)OptionsMenuCategory::Count;
+            // The cursor moves over the visible categories (not the locked debug one).
+            std::vector<int> categories;
+            int categoryRow = 0;
 
-            // Remove debug category from cursor select.
-            if (!s_isDebugUnlocked)
-                categoryCount -= 1;
-
-            MoveCursor(g_categoryIndex, g_flowStateTime, 0, categoryCount, []()
+            for (int i = 0; i < (int)OptionsMenuCategory::Count; i++)
             {
+                if (!IsCategoryVisible((OptionsMenuCategory)i))
+                    continue;
+
+                if (i == g_categoryIndex)
+                    categoryRow = (int)categories.size();
+
+                categories.push_back(i);
+            }
+
+            MoveCursor(categoryRow, g_flowStateTime, 0, (int)categories.size(), [&]()
+            {
+                g_categoryIndex = categories[categoryRow];
+
                 ResetOptionSelection();
 
                 g_categoryTime = ImGui::GetTime();

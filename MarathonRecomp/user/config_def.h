@@ -104,25 +104,34 @@ CONFIG_DEFINE_ENUM_LOCALISED("Video", ECutsceneAspectRatio, CutsceneAspectRatio,
 CONFIG_DEFINE_ENUM_LOCALISED("Video", EUIAlignmentMode, UIAlignmentMode, EUIAlignmentMode::Edge, false);
 
 CONFIG_DEFINE("VR", bool, VREnabled, false, true);
-CONFIG_DEFINE("VR", float, VRRenderScale, 1.0f, true);
-CONFIG_DEFINE("VR", float, VRScreenDistance, 2.5f, false);
-CONFIG_DEFINE("VR", float, VRScreenWidth, 3.0f, false);
+
+// The eyes' resolution, as a scale of the one the runtime recommends (applied
+// at once), and the floating screen for menus, loading screens, movies and
+// cutscenes: its distance and width, in metres (it is 16:9).
+CONFIG_DEFINE_LOCALISED("VR", float, VRRenderScale, 1.0f, false);
+CONFIG_DEFINE_LOCALISED("VR", float, VRScreenDistance, 2.5f, false);
+CONFIG_DEFINE_LOCALISED("VR", float, VRScreenWidth, 3.0f, false);
 
 // Game units per metre of head motion and eye distance (the game's units are
 // centimetres: a larger value makes the world look smaller), and the field of
-// view the game culls with in VR (vertical, in degrees; the headset sees more
-// than the game's 45).
-CONFIG_DEFINE("VR", float, VRWorldScale, 100.0f, false);
-CONFIG_DEFINE("VR", float, VRCullingFieldOfView, 110.0f, false);
+// view the game culls with in VR (vertical, in whole degrees; the headset
+// sees more than the game's 45).
+CONFIG_DEFINE_LOCALISED("VR", float, VRWorldScale, 100.0f, false);
+CONFIG_DEFINE_LOCALISED("VR", int32_t, VRCullingFieldOfView, 110, false);
 
 // The HUD panel in frames drawn per eye: its distance in front of the game
 // camera and its width, in metres (its height follows the game's screen).
-CONFIG_DEFINE("VR", float, VRHudDistance, 1.5f, false);
-CONFIG_DEFINE("VR", float, VRHudWidth, 1.4f, false);
+CONFIG_DEFINE_LOCALISED("VR", float, VRHudDistance, 1.5f, false);
+CONFIG_DEFINE_LOCALISED("VR", float, VRHudWidth, 1.4f, false);
+
+// The horizon lock: the eyes look out of the game camera without its roll,
+// or without its pitch and roll, so that only the head tilts the view.
+CONFIG_DEFINE_LOCALISED("VR", bool, VRLockRoll, true, false);
+CONFIG_DEFINE_LOCALISED("VR", bool, VRLockPitch, false, false);
 
 // Cutscenes drawn by the game go on the floating screen, as the game frames
 // them, instead of around the player (movies always do).
-CONFIG_DEFINE("VR", bool, VRCutsceneScreen, true, false);
+CONFIG_DEFINE_LOCALISED("VR", bool, VRCutsceneScreen, true, false);
 
 // VR diagnostics, only written to config.toml by hand: the camera and pass
 // logs and vr_shader_constants.txt; the desktop stereo test, swinging the

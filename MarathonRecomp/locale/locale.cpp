@@ -143,6 +143,28 @@ std::unordered_map<std::string_view, std::unordered_map<ELanguage, std::string>>
         }
     },
     {
+        "Options_Category_VR",
+        {
+            { ELanguage::English,  "VR settings" },
+            { ELanguage::Japanese, "VR設定" },
+            { ELanguage::German,   "VR-Einstellungen" },
+            { ELanguage::French,   "Paramètres VR" },
+            { ELanguage::Spanish,  "Configuración de VR" },
+            { ELanguage::Italian,  "Impostazioni VR" }
+        }
+    },
+    {
+        "Options_Desc_Category_VR",
+        {
+            { ELanguage::English,  "Adjust virtual reality settings." },
+            { ELanguage::Japanese, "VRの設定を変更します" },
+            { ELanguage::German,   "Verändere VR-Einstellungen." },
+            { ELanguage::French,   "Modifier les paramètres VR." },
+            { ELanguage::Spanish,  "Ajustar la configuración de VR." },
+            { ELanguage::Italian,  "Modifica le impostazioni VR." }
+        }
+    },
+    {
         "Options_Category_Debug",
         {
             { ELanguage::English,  "Debug settings" },

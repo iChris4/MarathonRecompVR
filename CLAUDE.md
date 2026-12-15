@@ -203,17 +203,19 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
 
 ### Enable
 - Pass `--vr`, or set `[VR] VREnabled = true` in `config.toml`.
-- The other `[VR]` keys:
+- The other `[VR]` keys, all in the options menu's VR tab (see "Comfort and options"):
 
   | Key | Meaning |
   |---|---|
-  | `VRRenderScale` | Scale of the runtime's recommended eye size; applies after a restart |
+  | `VRRenderScale` | Scale of the runtime's recommended eye size; applies at once |
   | `VRScreenDistance` | Distance of the floating screen, in metres |
   | `VRScreenWidth` | Width of the floating screen, in metres; it is 16:9 |
   | `VRWorldScale` | Game units per metre of head motion and eye distance, 100 by default (the game's units are centimetres). A larger value makes the world look smaller |
-  | `VRCullingFieldOfView` | The vertical field of view, in degrees, that the game culls with in VR. Default 110; the game's own is 45 |
+  | `VRCullingFieldOfView` | The vertical field of view, in whole degrees, that the game culls with in VR. Default 110; the game's own is 45 |
   | `VRHudDistance` | Distance of the HUD panel in front of the game camera, in metres. Default 1.5 |
   | `VRHudWidth` | Width of the HUD panel, in metres. Default 1.4; its height follows the game's 16:9 screen |
+  | `VRLockRoll` | Level horizon: the eyes look out of the game camera without its roll. Default on |
+  | `VRLockPitch` | The eyes look out of the game camera without its pitch (and roll); the player looks up and down with the head. Default off |
   | `VRCutsceneScreen` | Cutscenes go on the floating screen, as the game frames them, instead of around the player. Default on; movies always do |
 
 - Hidden keys, which `config.toml` only keeps if they are added by hand:
@@ -331,6 +333,22 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 - **Logs (`VRDiagnostics`):** every 5 s, frames with a HUD, draws on the panel, ImGui frames, fades, other draws covering the panel (by shader) and 2D left in the eyes; the largest untextured 2D draw with its bounds and `g_RTDimensions`, to check the fade test. The frame structure counts HUD and covering draws per pass.
 - **In Soleanna** (desktop test): 16–23 HUD draws a frame into `backbuffer` after `mainafterpp`; no fades, no other draws after the HUD; 60 fps with replay.
 
+### Comfort and options (`video_vr.cpp`, `video.cpp`, `ui/options_menu.cpp`)
+- **Horizon lock:** in stereo, E goes through L first (E' = L·E, `GetVRHorizonLock`), L being the rotation of the camera's view space that levels it: without its roll (`VRLockRoll`), or without its pitch and roll, keeping its heading (`VRLockPitch`). The world's up is +y (the water's plane is (0, 1, 0) in world space). L is the identity when the camera looks straight up or down.
+  - Each camera is levelled by its own view; a reflection camera by the main camera's (`g_vrLevelView`, the last one a `main` pass applied, kept at the frame's start for the replay), since an eye's reflection is its levelled camera mirrored.
+  - The quads placed around a projected point turn by the levelled camera's up, so they stand upright in the levelled world.
+  - The HUD panel and the floating screen are placed in the headset's space, so the lock does not move them.
+- **Live render scale:** `VideoConfigValueChangedCallback` passes a new `VRRenderScale` to `VR::SetRenderScale`. `Video::Present`, after the frame fence, waits for the GPU and calls `VR::ApplyRenderScale`, which replaces the three swapchains under `xr.cpp`'s lock and drops the retained layer. The game's screen follows: `ComputeViewportDimensions` and a deferred `Resize`.
+- **Options menu:**
+  - `OptionsMenuCategory::VR` comes before `Debug`. It is shown only in builds with `MARATHON_RECOMP_OPENXR`.
+  - The category cursor moves over the visible categories (`IsCategoryVisible`).
+  - Distances and sizes are shown in metres, the culling field of view in degrees, and the world scale as a percentage of 100 units per metre (step 1).
+  - Float sliders are kept on their steps (0.01, or 1 for the world scale), so they are saved as shown.
+  - The strings are in `locale/config_locale.cpp` and `locale/locale.cpp` (`Options_Category_VR`, `Options_Desc_Category_VR`), in all six languages.
+- **Not changed:**
+  - The townsfolk spawn cone (`CTownsKeeper_*`). A spawn point must pass `sub_8251DD00`, which is true inside a cone ahead of the camera (`sub_82689DC8(point, camera position, direction, angle, distance)`; 40° and 100 m by upstream's comment), and `sub_8251E358`, a Kaim query from the camera's position. Widening the cone would only spawn townsfolk in a wider area. Whether the headset's wider view shows them appear is still to check in Soleanna.
+  - No HUD marker projected on the CPU has been found in this game: the world markers (`balloonicon`, `csd3D`, `lensflare`) are placed by their vertex shaders.
+
 ### Test setup
 - **Headsets:**
   - Quest 3 through Virtual Desktop, which has its own OpenXR runtime. Phase 1 was confirmed on this one.
@@ -376,8 +394,13 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 
 Still to do in Phase 5: the other per-eye effects (bloom and luminance history, `RenderAction::Capture`, `MefiressSpecific`'s `c_mTexViewProj`, `pe.fxo`'s `c_UserView`).
 
-Next phases:
-- **Phase 6:** comfort settings and the options tab.
+**Phase 6** (comfort settings and the options tab) is committed and confirmed in the headset:
+- the VR tab in the options menu and its settings, including the horizon lock (`VRLockRoll`, `VRLockPitch`);
+- 60 fps held in Soleanna and its town missions;
+- it builds with the option on and off, and the flat title screen is unchanged;
+- not yet exercised: changing the headset resolution live (no `[VR] Rendering at` line in the test's log).
+
+Next phase:
 - **Phase 7:** Vulkan.
 
 ### Workflow

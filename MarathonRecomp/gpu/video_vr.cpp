@@ -538,6 +538,15 @@ static uint32_t g_vrPassFlags;
 // The last main camera applied in a world pass, for the logs.
 static bool g_vrMainViewValid;
 static float g_vrMainView[16];
+
+// The view a main pass applied last, for the horizon lock of the reflection
+// cameras (an eye's reflection is its levelled camera mirrored), in both
+// eyes' passes. The replay starts from the frame's start, as the left eye's
+// pass did, so both eyes level by the same camera.
+static bool g_vrLevelViewValid;
+static float g_vrLevelView[16];
+static bool g_vrLevelViewStartValid;
+static float g_vrLevelViewStart[16];
 static VRCameraSnapshot g_vrMainCamera;
 
 // The patch of the draw being made: clip' = clip * C on WVP, P and VP. Cached
@@ -741,6 +750,9 @@ void VRBeginRenderFrame(bool stereo, bool hudPanel)
     g_vrCameraType = UINT32_MAX;
     g_vrFramePasses.clear();
     g_vrNewPass = true;
+
+    g_vrLevelViewStartValid = g_vrLevelViewValid;
+    memcpy(g_vrLevelViewStart, g_vrLevelView, sizeof(g_vrLevelView));
 }
 
 static uint64_t ComputeVRFrameSignature()
@@ -980,6 +992,12 @@ void VRProcSetCamera(uint32_t slot)
     g_vrCameraType = g_vrPassDepth > 0 ? g_vrPassCameraIndex : UINT32_MAX;
     g_vrCameraSerial++;
 
+    if (g_vrCameraType == 0)
+    {
+        memcpy(g_vrLevelView, g_vrCamera.view, sizeof(g_vrLevelView));
+        g_vrLevelViewValid = true;
+    }
+
     if (!g_vrAnalysing || g_vrReplaying)
         return;
 
@@ -1184,10 +1202,116 @@ static bool LatchVRViews()
     return true;
 }
 
+// The horizon lock for a camera's view (row vectors): the rotation L of its
+// view space for which V * L is the camera levelled, without its roll
+// ([VR] VRLockRoll), or without its pitch and roll ([VR] VRLockPitch), the
+// world's up being +y. The eyes look out of the levelled camera (E' = L * E),
+// so the horizon stays level and only the head tilts it. Identity when the
+// camera looks straight up or down, where its heading is undefined.
+static VRMatrix GetVRHorizonLock(const float* values)
+{
+    VRMatrix lock = VRMatrixIdentity();
+
+    if (!Config::VRLockRoll && !Config::VRLockPitch)
+        return lock;
+
+    // The camera's right, up and back axes in the world: the view's columns.
+    VRMatrix view = VRViewToRowVectors(values);
+    double axes[3][3];
+
+    for (int i = 0; i < 3; i++)
+    {
+        double length = 0.0;
+
+        for (int k = 0; k < 3; k++)
+        {
+            axes[i][k] = view.m[k][i];
+            length += axes[i][k] * axes[i][k];
+        }
+
+        length = std::sqrt(length);
+
+        if (length < 1e-9)
+            return lock;
+
+        for (int k = 0; k < 3; k++)
+            axes[i][k] /= length;
+    }
+
+    double forward[3] = { -axes[2][0], -axes[2][1], -axes[2][2] };
+    double level[3][3];
+
+    if (Config::VRLockPitch)
+    {
+        // The heading alone; looking straight down or up, the camera's up gives it.
+        double x = forward[0];
+        double z = forward[2];
+
+        if (x * x + z * z < 0.05 * 0.05)
+        {
+            double sign = forward[1] < 0.0 ? 1.0 : -1.0;
+            x = sign * axes[1][0];
+            z = sign * axes[1][2];
+        }
+
+        double length = std::sqrt(x * x + z * z);
+
+        if (length < 1e-6)
+            return lock;
+
+        x /= length;
+        z /= length;
+
+        // Right = forward x up, up = +y, back = -forward.
+        double right[3] = { -z, 0.0, x };
+        double up[3] = { 0.0, 1.0, 0.0 };
+        double back[3] = { -x, 0.0, -z };
+
+        memcpy(level[0], right, sizeof(right));
+        memcpy(level[1], up, sizeof(up));
+        memcpy(level[2], back, sizeof(back));
+    }
+    else
+    {
+        // The forward axis kept, the right axis flattened onto the floor.
+        double right[3] = { -forward[2], 0.0, forward[0] };
+        double length = std::sqrt(right[0] * right[0] + right[2] * right[2]);
+
+        if (length < 0.05)
+            return lock;
+
+        right[0] /= length;
+        right[2] /= length;
+
+        // Up = right x forward.
+        double up[3] =
+        {
+            right[1] * forward[2] - right[2] * forward[1],
+            right[2] * forward[0] - right[0] * forward[2],
+            right[0] * forward[1] - right[1] * forward[0]
+        };
+
+        memcpy(level[0], right, sizeof(right));
+        memcpy(level[1], up, sizeof(up));
+        memcpy(level[2], axes[2], sizeof(axes[2]));
+    }
+
+    // V * L has the levelled axes as its columns: L = transpose(axes) * level.
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+            lock.m[i][j] = axes[i][0] * level[j][0] + axes[i][1] * level[j][1] + axes[i][2] * level[j][2];
+    }
+
+    return lock;
+}
+
 // C = P^-1 * E * P' for the camera applied (row vectors: clip' = clip * C).
 // In stereo, E is the eye's transform from the camera's view space and P' the
-// camera's projection with the eye's frustum; for the desktop test, E moves
-// the eye along the view's x axis by the offset and P' = P. At infinity, E
+// camera's projection with the eye's frustum, and E goes through the horizon
+// lock first (a reflection camera's from the main camera's view); for the
+// desktop test, E moves the eye along the view's x axis by the offset and
+// P' = P. At infinity, E
 // keeps only the eye's rotation: for what the game places at a distance in a
 // direction and means to be infinitely far (the sun of the lens flare).
 static bool UpdateVRPatch(bool atInfinity)
@@ -1220,7 +1344,14 @@ static bool UpdateVRPatch(bool atInfinity)
 
     if (eye >= 0)
     {
+        const float* levelView = IsVRReflectionCameraType(g_vrCameraType)
+            ? (g_vrLevelViewValid ? g_vrLevelView : nullptr)
+            : g_vrCamera.view;
+
         eyeFromView = g_vrEyeFromView[eye];
+
+        if (levelView != nullptr)
+            eyeFromView = VRMatrixMultiply(GetVRHorizonLock(levelView), eyeFromView);
 
         // The eye's frustum with the game's depth terms (its near and far
         // planes, and reverse Z). x and y keep the game's signs, the
@@ -1272,9 +1403,11 @@ static bool UpdateVRPatch(bool atInfinity)
     {
         // Offsets on the screen: through the game's field of view to a direction,
         // turned by the eye's roll against the camera (the camera's up in the
-        // eye's view), and through the eye's field of view back to the screen.
-        double upX = eyeFromView.m[1][0];
-        double upY = eyeFromView.m[1][1];
+        // eye's view; the levelled camera's, so that with the horizon lock the
+        // quads stand upright in the levelled world), and through the eye's
+        // field of view back to the screen.
+        double upX = g_vrEyeFromView[eye].m[1][0];
+        double upY = g_vrEyeFromView[eye].m[1][1];
         double length = std::sqrt(upX * upX + upY * upY);
 
         if (length > 1e-9 && projection.m[0][0] != 0.0 && projection.m[1][1] != 0.0)
@@ -1539,6 +1672,9 @@ void VRBeginReplay()
     g_vrCameraType = UINT32_MAX;
     g_vrEyeWorldDraws = 0;
     g_vrEyeHudDraws = 0;
+
+    g_vrLevelViewValid = g_vrLevelViewStartValid;
+    memcpy(g_vrLevelView, g_vrLevelViewStart, sizeof(g_vrLevelView));
 }
 
 void VREndReplay()
