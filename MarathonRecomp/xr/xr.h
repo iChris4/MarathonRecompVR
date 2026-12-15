@@ -82,7 +82,7 @@ struct VR
 
 #ifdef MARATHON_RECOMP_OPENXR
     // Creates the OpenXR instance and finds the headset. False keeps the game flat.
-    // vulkan is the graphics API the game will use; sessions need D3D12 for now.
+    // vulkan picks the graphics API the session will use (D3D12 otherwise).
     static bool Init(bool vulkan);
     static bool IsInitialized();
 

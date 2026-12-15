@@ -1266,7 +1266,8 @@ static void ApplyLowEndDefaults()
 
 using RenderInterfaceFunction = std::unique_ptr<RenderInterface>();
 
-static bool TryCreateHostDevice(std::vector<RenderInterfaceFunction*>& interfaceFunctions, bool graphicsApiRetry)
+// vrVulkan: the graphics API of the VR session, if VR is initialised.
+static bool TryCreateHostDevice(std::vector<RenderInterfaceFunction*>& interfaceFunctions, bool graphicsApiRetry, bool vrVulkan)
 {
 #ifdef MARATHON_RECOMP_D3D12
     // Never silently move a VR session to Vulkan.
@@ -1298,12 +1299,10 @@ static bool TryCreateHostDevice(std::vector<RenderInterfaceFunction*>& interface
                 continue;
             }
 
-            // The VR session's graphics API (D3D12 for now) on the GPU the runtime requires.
+            // The VR session's graphics API on the GPU the runtime requires.
             std::string vrAdapterName;
-#ifdef MARATHON_RECOMP_D3D12
-            if (VR::IsInitialized() && interfaceFunction == CreateD3D12Interface)
+            if (VR::IsInitialized() && (interfaceFunction == CreateVulkanInterface) == vrVulkan)
                 vrAdapterName = VR::GetAdapterName(g_interface.get());
-#endif
 
             g_device = g_interface->createDevice(!vrAdapterName.empty() ? vrAdapterName : Config::GraphicsDevice.Value);
             if (g_device != nullptr)
@@ -1395,9 +1394,9 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     GameWindow::Init(sdlVideoDriver);
 
     // OpenXR must find the headset before the device exists: the runtime decides
-    // the GPU. The session uses the graphics API the game would pick (Vulkan under
-    // Wine or when chosen, D3D12 otherwise), and needs D3D12 for now; a retry
-    // after a crash stays flat.
+    // the GPU, and for Vulkan the extensions plume enables. The session uses the
+    // graphics API the game would pick (Vulkan under Wine or when chosen, D3D12
+    // otherwise); a retry after a crash stays flat.
     bool vrVulkan = false;
 #ifdef MARATHON_RECOMP_D3D12
     vrVulkan = DetectWine() || Config::GraphicsAPI == EGraphicsAPI::Vulkan;
@@ -1424,7 +1423,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     interfaceFunctions.push_back(CreateVulkanInterface);
 #endif
 
-    if (!TryCreateHostDevice(interfaceFunctions, graphicsApiRetry))
+    if (!TryCreateHostDevice(interfaceFunctions, graphicsApiRetry, vrVulkan))
     {
         VR::Shutdown();
         return false;
@@ -1436,9 +1435,9 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
         return false;
     }
 
-    if (VR::IsInitialized() && g_backend != Backend::D3D12)
+    if (VR::IsInitialized() && (g_backend == Backend::VULKAN) != vrVulkan)
     {
-        LOGN_WARNING("[VR] D3D12 could not be used for the VR session. The game will run without VR.");
+        LOGFN_WARNING("[VR] {} could not be used for the VR session. The game will run without VR.", vrVulkan ? "Vulkan" : "D3D12");
         VR::Shutdown();
     }
 

@@ -2,7 +2,7 @@ project("MarathonRecomp")
 
 if (WIN32)
     option(MARATHON_RECOMP_D3D12 "Add D3D12 support for rendering" ON)
-    option(MARATHON_RECOMP_OPENXR "Add OpenXR (VR) support, with D3D12" ON)
+    option(MARATHON_RECOMP_OPENXR "Add OpenXR (VR) support, with D3D12 or Vulkan" ON)
 endif()
 
 if (MARATHON_RECOMP_OPENXR AND NOT MARATHON_RECOMP_D3D12)
@@ -225,6 +225,7 @@ if (MARATHON_RECOMP_OPENXR)
     set(MARATHON_RECOMP_XR_CXX_SOURCES
         "xr/xr.cpp"
         "xr/xr_d3d12.cpp"
+        "xr/xr_vulkan.cpp"
         "xr/xr_input.cpp"
         "xr/core/openxr_runtime.cpp"
     )

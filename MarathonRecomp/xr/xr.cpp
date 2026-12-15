@@ -1,5 +1,6 @@
 #include "xr.h"
 #include "xr_d3d12.h"
+#include "xr_vulkan.h"
 #include "xr_input.h"
 
 #include <vr/openxr_runtime.h>
@@ -25,16 +26,18 @@ struct XrSwapchainState
 static std::unique_ptr<PortVr::OpenXRRuntime> g_runtime;
 static std::mutex g_mutex;
 
-// The device the swapchain images are wrapped for. Sessions use D3D12
-// (XR_KHR_D3D12_enable); Vulkan comes later.
+// The graphics API of the session (XR_KHR_vulkan_enable or XR_KHR_D3D12_enable),
+// and the device the swapchain images are wrapped for.
+static bool g_vulkanBackend;
 static plume::RenderDevice* g_renderDevice;
 
 // Frame and swapchain calls that may use the session's queue take this lock.
-// D3D12 queues are free-threaded, so it holds nothing; a Vulkan session will
-// have to keep them off the render thread's submissions.
+// D3D12 queues are free-threaded, so it holds nothing there. With Vulkan the
+// runtime may submit to the session's queue in those calls, which must not
+// overlap the render thread's submissions: plume submits under the same lock.
 static std::unique_lock<std::mutex> LockGraphicsQueue()
 {
-    return std::unique_lock<std::mutex>();
+    return g_vulkanBackend ? XrVulkan::LockQueue() : std::unique_lock<std::mutex>();
 }
 
 static int64_t g_swapchainFormat;
@@ -210,7 +213,9 @@ static bool CreateSwapchain(XrSwapchainState& swapchain, uint32_t width, uint32_
     swapchain.width = width;
     swapchain.height = height;
 
-    result = XrD3D12::EnumerateSwapchainImages(swapchain.handle, width, height, g_imageFormat, swapchain.images);
+    result = g_vulkanBackend ?
+        XrVulkan::EnumerateSwapchainImages(swapchain.handle, width, height, g_imageFormat, g_renderDevice, swapchain.images) :
+        XrD3D12::EnumerateSwapchainImages(swapchain.handle, width, height, g_imageFormat, swapchain.images);
     g_runtime->ObserveResult(result);
     if (XR_FAILED(result))
     {
@@ -488,23 +493,20 @@ bool VR::Init(bool vulkan)
     if (g_runtime != nullptr)
         return true;
 
-    if (vulkan)
-    {
-        LOGN_WARNING("[VR] VR needs D3D12 for now (set GraphicsAPI to Auto or D3D12); the game will run without VR.");
-        return false;
-    }
+    g_vulkanBackend = vulkan;
 
     PortVr::OpenXRConfig config;
     config.application_name = "Marathon Recompiled";
     config.engine_name = "MarathonRecomp";
     config.reference_space = XR_REFERENCE_SPACE_TYPE_LOCAL;
-    config.required_extensions = { XrD3D12::EXTENSION_NAME };
+    config.required_extensions = { vulkan ? XrVulkan::EXTENSION_NAME : XrD3D12::EXTENSION_NAME };
     config.optional_extensions = { "XR_KHR_win32_convert_performance_counter_time", "XR_KHR_visibility_mask" };
     config.resolution_scale = std::clamp(Config::VRRenderScale.Value, 0.25f, 2.0f);
 
     g_runtime = std::make_unique<PortVr::OpenXRRuntime>(LogOpenXR);
 
-    bool prepared = g_runtime->Initialize(config) && XrD3D12::QueryGraphicsRequirements(*g_runtime);
+    bool prepared = g_runtime->Initialize(config) &&
+        (vulkan ? XrVulkan::Prepare(*g_runtime) : XrD3D12::QueryGraphicsRequirements(*g_runtime));
 
     if (!prepared)
     {
@@ -533,7 +535,7 @@ std::string VR::GetAdapterName(plume::RenderInterface* renderInterface)
     if (g_runtime == nullptr)
         return {};
 
-    return XrD3D12::GetAdapterName();
+    return g_vulkanBackend ? XrVulkan::GetDeviceName(*g_runtime, renderInterface) : XrD3D12::GetAdapterName();
 }
 
 bool VR::CreateSession(plume::RenderDevice* device, plume::RenderCommandQueue* queue)
@@ -541,15 +543,16 @@ bool VR::CreateSession(plume::RenderDevice* device, plume::RenderCommandQueue* q
     if (g_runtime == nullptr)
         return false;
 
-    if (!XrD3D12::IsDeviceOnRequiredAdapter(device))
+    bool onRequiredDevice = g_vulkanBackend ? XrVulkan::IsDeviceOnRequiredGpu(*g_runtime, device) : XrD3D12::IsDeviceOnRequiredAdapter(device);
+    if (!onRequiredDevice)
     {
-        LOGN_ERROR("[VR] The D3D12 device is not on the GPU the OpenXR runtime requires.");
+        LOGFN_ERROR("[VR] The {} device is not on the GPU the OpenXR runtime requires.", g_vulkanBackend ? "Vulkan" : "D3D12");
         return false;
     }
 
     g_renderDevice = device;
 
-    const void* binding = XrD3D12::GetGraphicsBinding(device, queue);
+    const void* binding = g_vulkanBackend ? XrVulkan::GetGraphicsBinding(device, queue) : XrD3D12::GetGraphicsBinding(device, queue);
     bool sessionCreated;
     {
         auto queueLock = LockGraphicsQueue();
@@ -559,7 +562,11 @@ bool VR::CreateSession(plume::RenderDevice* device, plume::RenderCommandQueue* q
     if (!sessionCreated)
         return false;
 
-    if (!XrD3D12::SelectSwapchainFormat(g_runtime->SwapchainFormats(), g_swapchainFormat, g_imageFormat, g_swapchainSrgb))
+    bool formatSelected = g_vulkanBackend ?
+        XrVulkan::SelectSwapchainFormat(g_runtime->SwapchainFormats(), g_swapchainFormat, g_imageFormat, g_swapchainSrgb) :
+        XrD3D12::SelectSwapchainFormat(g_runtime->SwapchainFormats(), g_swapchainFormat, g_imageFormat, g_swapchainSrgb);
+
+    if (!formatSelected)
         return false;
 
     if (!CreateSwapchain(g_screenSwapchain, g_renderWidth, g_renderHeight, "screen") ||
@@ -572,7 +579,8 @@ bool VR::CreateSession(plume::RenderDevice* device, plume::RenderCommandQueue* q
     if (!XrInput::Create(*g_runtime))
         LOGN_WARNING("[VR] Motion controllers are unavailable; use a gamepad or the keyboard.");
 
-    LOGFN("[VR] Session created on '{}' ({}, D3D12).", g_runtime->RuntimeInfo().system_name, g_runtime->RuntimeInfo().runtime_name);
+    LOGFN("[VR] Session created on '{}' ({}, {}).", g_runtime->RuntimeInfo().system_name, g_runtime->RuntimeInfo().runtime_name,
+        g_vulkanBackend ? "Vulkan" : "D3D12");
 
     StartPacing();
     return true;

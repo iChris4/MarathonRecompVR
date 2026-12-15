@@ -155,7 +155,7 @@ There are three ways to hook:
 **Render commands.**
 - Render commands are `std::variant` structs (`gpu/render_command.h`, namespace `RenderCommands`).
 - The game thread enqueues them into `g_renderQueue`, and the render thread dispatches them to `ProcRenderCommand(const RenderCommands::X&)` through `std::visit`.
-- The RHI is **plume** (`thirdparty/plume`, renderbag `230c502`).
+- The RHI is **plume** (`thirdparty/plume`): renderbag's `230c502` plus one commit, on the `marathon-openxr` branch of the `iChris4/plume` fork. That commit lets the game add Vulkan extensions (`VulkanAdditionalInstanceExtensions`, `VulkanAdditionalDeviceExtensions`), for OpenXR.
 
 **Shader constants.**
 - The guest writes them through `BeginShaderConstantF4` (`sub_825466E8`).
@@ -229,7 +229,7 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
 - Without a runtime or headset, the game falls back to flat and logs why.
 
 ### Build
-- The CMake option `MARATHON_RECOMP_OPENXR` is Windows-only, on by default, and requires D3D12. It defines `MARATHON_RECOMP_OPENXR`.
+- The CMake option `MARATHON_RECOMP_OPENXR` is Windows-only, on by default, and requires `MARATHON_RECOMP_D3D12`. It defines `MARATHON_RECOMP_OPENXR`. Sessions run on D3D12 or Vulkan.
 - It uses vcpkg's `openxr-loader` 1.1.60, linked statically.
 - The `xr_*` host shaders are compiled only under the option, because they have no Metal versions.
 - Builds without the option get inline no-op stubs from `xr/xr.h`.
@@ -237,10 +237,12 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
 ### Code: `MarathonRecomp/xr/`, copied from UnleashedRecompVR and adapted
 - **`core/`** is vendored verbatim from PrimedGun (`PortVr::OpenXRRuntime`, GPL-3.0-or-later). It is compiled without the PCH and with `MP_ENABLE_OPENXR`.
 - **`xr.h/.cpp`** is the `VR` facade.
-  - It is D3D12-only for now. `VR::Init(true)`, meaning Vulkan, logs the reason and returns false.
+  - The session uses the graphics API the game picks: Vulkan under Wine or with `GraphicsAPI = Vulkan`, D3D12 otherwise. `VR::Init(vulkan)` chooses `XR_KHR_vulkan_enable` or `XR_KHR_D3D12_enable`.
+  - With Vulkan, the OpenXR calls that may use the session's queue (session, swapchain and frame calls) take plume's lock on that queue (`LockGraphicsQueue`), under which plume submits and presents. D3D12 needs no lock.
   - A pacing thread always owns xrWaitFrame, xrBeginFrame and xrEndFrame. The game hands frames over in `VR::EndFrame`.
   - Game frames are scheduled 60 a second in headset cycles (`GetCyclesPerGameFrame`): 2 cycles per frame at 120 Hz, and alternately 1 and 2 at 90 Hz. Use 120 Hz.
-- **`xr_d3d12.*` and `xr_input.*`** are unchanged from Unleashed.
+- **`xr_d3d12.*`, `xr_vulkan.*` and `xr_input.*`** are unchanged from Unleashed (`xr_vulkan` as of its commit `ffcffd9`, without the foveation).
+  - `xr_vulkan.cpp`: the graphics requirements; the runtime's instance and device extensions, handed to plume before it creates Vulkan (`XrVulkan::Prepare`); the physical device the runtime requires, as plume's preferred device; the session binding from plume's handles; the sRGB swapchain format; and the swapchain images wrapped as plume textures that do not own them, in `COLOR_WRITE`.
   - `xr_input.cpp` maps the controllers to an Xbox pad by physical position. The full layout is in `xr_input.h`.
   - It syncs them once per headset frame, in `VR::BeginFrame`.
 
@@ -259,7 +261,7 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 
 | Where | What it does in VR |
 |---|---|
-| `CreateHostDevice` | Calls `VR::Init` before creating the device and uses the runtime's adapter. Does not redirect Intel or Wine to Vulkan. Calls `VR::CreateSession` on the direct queue. Creates the output pipeline (`xr_output_ps`, into `VR::GetImageFormat()`) and the mirror pipeline (`xr_blit_ps`). |
+| `CreateHostDevice` | Calls `VR::Init` with the API the game picks, before creating the device, and creates the device of that API on the runtime's GPU (`VR::GetAdapterName`). If the device ends up on the other API (a fallback), VR is shut down and the game runs flat. Does not redirect Intel to Vulkan while VR uses D3D12. Calls `VR::CreateSession` on the direct queue. Creates the output pipeline (`xr_output_ps`, into `VR::GetImageFormat()`) and the mirror pipeline (`xr_blit_ps`). |
 | `CheckSwapChain` | Turns window vsync off; the window size never triggers a resize. |
 | `BeginCommandList` | Creates the intermediary even while the window is minimised. Creates `g_vrOutputTexture` at the eye image size. Its `ProcRenderCommand` starts recording the frame and snapshots the render state (see "Stereo"). |
 | `WaitOnSwapChain` | Calls `VR::BeginFrame`. |
@@ -418,8 +420,12 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 - the headset resolution changes live (`[VR] Rendering at 1208x1014 per eye (scale 0.30)`, then 5034x4224 at 1.25), with 3–5 headset frames without a picture at each change;
 - it builds with the option on and off, and the flat title screen is unchanged.
 
-Next phase:
-- **Phase 7:** Vulkan.
+**Phase 7** (Vulkan) is committed and confirmed in the headset:
+- the session on Vulkan with `GraphicsAPI = Vulkan`, on SteamVR with the PS VR2 at 90 Hz (`[VR] Session created on 'SteamVR/OpenXR : lighthouse' (SteamVR/OpenXR, Vulkan)`), with sRGB swapchain images (`B8G8R8A8_SRGB`);
+- the title screen's movies on the floating screen, White Acropolis per eye with the HUD panel, at 60 fps (300 new frames per 5 s, out of 451 headset frames);
+- it builds with the option on and off, and the flat title screen is unchanged on D3D12 and on Vulkan.
+
+Phases 1 to 7 are done. Single-pass stereo, the mask of the area the lenses hide, and foveation get a plan of their own.
 
 ### Workflow
 Each phase ends with these steps:

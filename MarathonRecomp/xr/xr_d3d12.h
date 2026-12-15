@@ -9,8 +9,8 @@ namespace PortVr
 }
 
 // The D3D12 half of the OpenXR layer. Everything that needs d3d12.h, plume's
-// D3D12 backend or openxr_platform.h stays in xr_d3d12.cpp, so a Vulkan
-// backend can later implement the same functions.
+// D3D12 backend or openxr_platform.h stays in xr_d3d12.cpp; xr_vulkan
+// implements the same functions for Vulkan.
 namespace XrD3D12
 {
     inline constexpr const char* EXTENSION_NAME = "XR_KHR_D3D12_enable";
