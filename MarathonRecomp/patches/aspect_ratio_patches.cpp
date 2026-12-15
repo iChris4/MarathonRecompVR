@@ -1,5 +1,6 @@
 #include "aspect_ratio_patches.h"
 #include <gpu/video.h>
+#include <gpu/video_vr.h>
 #include <hid/hid.h>
 #include <patches/csd_modifier.h>
 #include <patches/csd_modifier_manager.h>
@@ -1256,6 +1257,8 @@ PPC_FUNC(sub_8264AC48)
     if (Config::CutsceneAspectRatio == ECutsceneAspectRatio::Original)
         BlackBar::Show();
 
+    VRNoteCutscene();
+
     __imp__sub_8264AC48(ctx, base);
 }
 
@@ -1330,6 +1333,7 @@ PPC_FUNC(sub_8264CC90)
     const auto pMovieObjectWmv = reinterpret_cast<Sonicteam::MovieObjectWmv*>(base + ctx.r3.u32);
 
     g_isMoviePlaying = true;
+    VRNoteMovie();
 
     static XXH64_hash_t lastMovieNameHash{};
     static bool movieUsesCustomDimensions{};

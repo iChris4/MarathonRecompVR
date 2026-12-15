@@ -190,12 +190,15 @@ namespace RenderCommands
         uint32_t slot;
     };
 
-    // VR: the world's draw job for a camera type begins and ends.
+    // VR: the world's draw job for a camera type begins and ends. cutscene,
+    // movie: one plays, and the frame goes on the floating screen.
     struct VRBeginPass
     {
         uint32_t cameraIndex;
         uint32_t modeFlags;
         uint32_t passFlags;
+        bool cutscene;
+        bool movie;
     };
 
     struct VREndPass {};

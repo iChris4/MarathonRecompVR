@@ -120,6 +120,10 @@ CONFIG_DEFINE("VR", float, VRCullingFieldOfView, 110.0f, false);
 CONFIG_DEFINE("VR", float, VRHudDistance, 1.5f, false);
 CONFIG_DEFINE("VR", float, VRHudWidth, 1.4f, false);
 
+// Cutscenes drawn by the game go on the floating screen, as the game frames
+// them, instead of around the player (movies always do).
+CONFIG_DEFINE("VR", bool, VRCutsceneScreen, true, false);
+
 // VR diagnostics, only written to config.toml by hand: the camera and pass
 // logs and vr_shader_constants.txt; the desktop stereo test, swinging the
 // world's cameras sideways by this many game units (flat only); the desktop

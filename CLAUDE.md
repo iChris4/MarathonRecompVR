@@ -214,6 +214,7 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   | `VRCullingFieldOfView` | The vertical field of view, in degrees, that the game culls with in VR. Default 110; the game's own is 45 |
   | `VRHudDistance` | Distance of the HUD panel in front of the game camera, in metres. Default 1.5 |
   | `VRHudWidth` | Width of the HUD panel, in metres. Default 1.4; its height follows the game's 16:9 screen |
+  | `VRCutsceneScreen` | Cutscenes go on the floating screen, as the game frames them, instead of around the player. Default on; movies always do |
 
 - Hidden keys, which `config.toml` only keeps if they are added by hand:
 
@@ -301,7 +302,13 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
   3. `ReplayVRCommands` runs the recording, with `VRBeginReplay`/`VREndReplay` around it (eye 1; no statistics).
   4. The right eye goes to its image. The frame is submitted as a projection layer with the views it was drawn with.
 - **Views:** latched at the frame's first patchable draw (`LatchVRViews`), and kept for both eyes and for the submission.
-- **Flat frames** go to the floating screen: frames with no patched draw (menus, movies, loading), frames without views, and split screen.
+- **Flat frames** go to the floating screen: frames with no patched draw (menus, movies, loading), frames without views, split screen, cutscenes and movies.
+- **Cutscenes and movies:**
+  - `VRBeginGameFrame`, from `DocMarathonState::Update`, counts game frames, but not while paused.
+  - `EventEntityTask::Update` (`sub_8264AC48`, a cutscene) calls `VRNoteCutscene` and `MovieObjectWmv::Draw` (`sub_8264CC90`) calls `VRNoteMovie`, both in `aspect_ratio_patches.cpp`. Each records the game frame.
+  - The world job's hook says in `VRBeginPass` whether either happened in the last 2 game frames; a cutscene counts only with `VRCutsceneScreen`.
+  - The frame's first world pass latches that (`g_vrSceneFrame`). The frame then patches nothing, draws its HUD in the frame, and goes on the floating screen. The changes are logged (`[VR] A cutscene plays`, `A movie plays`, `The cutscene or movie is over`).
+  - The title screen's background is a movie (`sound\title_loop_GBn.wmv`, its music too). Its frames have world passes without draws through a camera, so they were flat already.
 - **Split screen:** a frame that applies two different main camera objects in `main` world passes stops patching and is drawn flat. So are the next 60 frames after the last one that does. Both changes are logged.
 - **Culling:** `sub_82590938` (`CameraImp`'s culling frustum) is wrapped to set a flag. In VR, `CameraImp_SetFOV` then raises the culling field of view to `VRCullingFieldOfView`; the projection keeps the game's 45°.
 - **Radial blur** is off in VR (`DisableRadialBlur`).
@@ -362,7 +369,12 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 - the sky is at infinity; the sun's glow stays centred on the sun, keeps its angle and faces the player, without the visibility test's black quad, and is hidden while the sun is outside the eye's view;
 - it builds with the option on and off, and the flat title screen is unchanged.
 
-Still to do in Phase 5: movies and cutscenes on the floating screen (`VRCutsceneScreen`), and the other per-eye effects (bloom and luminance history, `RenderAction::Capture`, `MefiressSpecific`'s `c_mTexViewProj`, `pe.fxo`'s `c_UserView`).
+**Phase 5, third part** (cutscenes and movies on the floating screen) is committed and confirmed in the headset:
+- the logos, the title screen and the pre-rendered cutscenes (`e0000`) are movies, and stay flat;
+- cutscenes drawn in 3D by the engine go on the floating screen, and the world returns to stereo with the HUD panel when the player gets control;
+- it builds with the option on and off, and the flat title screen is unchanged.
+
+Still to do in Phase 5: the other per-eye effects (bloom and luminance history, `RenderAction::Capture`, `MefiressSpecific`'s `c_mTexViewProj`, `pe.fxo`'s `c_UserView`).
 
 Next phases:
 - **Phase 6:** comfort settings and the options tab.

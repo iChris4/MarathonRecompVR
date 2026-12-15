@@ -1,6 +1,7 @@
 #include "app.h"
 #include <gpu/imgui/imgui_snapshot.h>
 #include <gpu/video.h>
+#include <gpu/video_vr.h>
 #include <hid/message/messages.h>
 #include <hid/hid.h>
 #include <install/installer.h>
@@ -161,6 +162,9 @@ PPC_FUNC(sub_825EA610)
 
     Video::WaitOnSwapChain();
     Video::BeginCpuFrame();
+
+    // VR: the game frame's clock for cutscenes and movies, held while paused.
+    VRBeginGameFrame(App::s_isPaused);
 
     // Correct small delta time errors.
     if (Config::FPS >= FPS_MIN && Config::FPS < FPS_MAX)

@@ -447,10 +447,41 @@ PPC_FUNC(sub_82590740)
     __imp__sub_82590740(ctx, base);
 }
 
+// Cutscenes and movies: the game frames (DocMarathonState::Update, not counted
+// while paused) in which the game last updated a cutscene or drew a movie. One
+// plays while it did in the last VR_SCENE_HOLD_FRAMES frames, so the frame the
+// world is drawn in sees it whichever guest thread draws.
+static constexpr uint64_t VR_SCENE_HOLD_FRAMES = 2;
+static std::atomic<uint64_t> g_vrGameFrame{ VR_SCENE_HOLD_FRAMES + 1 };
+static std::atomic<uint64_t> g_vrCutsceneGameFrame;
+static std::atomic<uint64_t> g_vrMovieGameFrame;
+
+void VRBeginGameFrame(bool paused)
+{
+    if (!paused)
+        g_vrGameFrame.fetch_add(1);
+}
+
+void VRNoteCutscene()
+{
+    g_vrCutsceneGameFrame = g_vrGameFrame.load();
+}
+
+void VRNoteMovie()
+{
+    g_vrMovieGameFrame = g_vrGameFrame.load();
+}
+
+static bool IsVRScenePlaying(const std::atomic<uint64_t>& sceneGameFrame)
+{
+    return g_vrGameFrame.load() - sceneGameFrame.load() <= VR_SCENE_HOLD_FRAMES;
+}
+
 // The world's draw job for one camera (vtable 0x8205071C, slot +0x08), as the
 // render scripts' RenderWorld makes it: the camera type at +0x38 indexes the
 // screen's cameras, whose draw (CameraImp slot +0x34) it calls with the kinds
-// of geometry flagged at +0x3C/+0x3D and the passes at +0x40.
+// of geometry flagged at +0x3C/+0x3D and the passes at +0x40. It also says
+// whether a cutscene ([VR] VRCutsceneScreen) or a movie plays.
 PPC_FUNC_IMPL(__imp__sub_82668928);
 PPC_FUNC(sub_82668928)
 {
@@ -458,8 +489,10 @@ PPC_FUNC(sub_82668928)
     uint32_t cameraIndex = *reinterpret_cast<const be<uint32_t>*>(pJob + 0x38);
     uint32_t modeFlags = uint32_t(pJob[0x3C]) | (uint32_t(pJob[0x3D]) << 8);
     uint32_t passFlags = *reinterpret_cast<const be<uint32_t>*>(pJob + 0x40);
+    bool cutscene = Config::VRCutsceneScreen && IsVRScenePlaying(g_vrCutsceneGameFrame);
+    bool movie = IsVRScenePlaying(g_vrMovieGameFrame);
 
-    g_renderQueue.enqueue(RenderCommands::VRBeginPass{ cameraIndex, modeFlags, passFlags });
+    g_renderQueue.enqueue(RenderCommands::VRBeginPass{ cameraIndex, modeFlags, passFlags, cutscene, movie });
     __imp__sub_82668928(ctx, base);
     g_renderQueue.enqueue(RenderCommands::VREndPass{});
 }
@@ -559,6 +592,14 @@ static uint32_t g_vrFrameMainCamera;
 static bool g_vrSplitScreenFrame;
 static uint32_t g_vrSplitScreenHold;
 
+// Cutscenes and movies: the frame's first world pass (before anything the
+// patch applies to) says whether one plays, and the frame is then drawn flat,
+// for the floating screen. g_vrSceneShown: what the last frame that drew the
+// world showed (0 the world per eye, 1 a cutscene, 2 a movie), for the log.
+static bool g_vrSceneLatched;
+static bool g_vrSceneFrame;
+static uint32_t g_vrSceneShown;
+
 // One pass of the frame, for the detailed log: a world pass (between the
 // markers) or a run of draws outside them into the same target.
 struct VRPassLog
@@ -613,6 +654,7 @@ struct VRStatistics
     uint32_t immersiveFrames = 0;
     uint32_t flatFrames = 0;
     uint32_t splitScreenFrames = 0;
+    uint32_t sceneFrames = 0; // Frames with world passes during a cutscene or a movie.
     uint32_t projectionChecks = 0;
     float projectionDifferenceRows = 0.0f;
     float projectionDifferenceColumns = 0.0f;
@@ -681,6 +723,8 @@ void VRBeginRenderFrame(bool stereo, bool hudPanel)
     g_vrViews = {};
     g_vrFrameMainCamera = 0;
     g_vrSplitScreenFrame = false;
+    g_vrSceneLatched = false;
+    g_vrSceneFrame = false;
 
     // The desktop stereo test: the world's cameras swing sideways by up to
     // [VR] VRDebugEyeOffset game units each way, there and back in 4 s.
@@ -760,8 +804,8 @@ static void LogVRStatistics()
 
     if (s.immersiveFrames != 0 || s.flatFrames != 0)
     {
-        LOGFN("[VR] Last 5 s, headset: {} frames drawn per eye, {} on the floating screen ({} with several main cameras: split screen).",
-            s.immersiveFrames, s.flatFrames, s.splitScreenFrames);
+        LOGFN("[VR] Last 5 s, headset: {} frames drawn per eye, {} on the floating screen ({} with several main cameras: split screen; {} with world passes during a cutscene or movie).",
+            s.immersiveFrames, s.flatFrames, s.splitScreenFrames, s.sceneFrames);
     }
 
     if (s.hudFrames != 0 || s.backBuffer2DBefore != 0)
@@ -896,6 +940,8 @@ void VREndRenderFrame()
             s.immersiveFrames++;
         else
             s.flatFrames++;
+
+        s.sceneFrames += g_vrSceneFrame;
     }
 
     if (Config::VRDiagnostics)
@@ -1033,8 +1079,31 @@ void VRProcSetCamera(uint32_t slot)
     }
 }
 
-void VRProcBeginPass(uint32_t cameraIndex, uint32_t modeFlags, uint32_t passFlags)
+void VRProcBeginPass(uint32_t cameraIndex, uint32_t modeFlags, uint32_t passFlags, bool cutscene, bool movie)
 {
+    // The frame's first world pass: a cutscene or a movie keeps it flat.
+    if (!g_vrSceneLatched && !g_vrReplaying)
+    {
+        g_vrSceneLatched = true;
+        g_vrSceneFrame = cutscene || movie;
+
+        uint32_t shown = cutscene ? 1 : (movie ? 2 : 0);
+
+        if (shown != g_vrSceneShown && (VR::IsActive() || Config::VRDebugEyeOffset != 0.0f))
+        {
+            static const char* messages[] =
+            {
+                "[VR] The cutscene or movie is over.",
+                "[VR] A cutscene plays: drawn on the floating screen.",
+                "[VR] A movie plays: drawn on the floating screen."
+            };
+
+            LOGN(messages[shown]);
+        }
+
+        g_vrSceneShown = shown;
+    }
+
     if (g_vrPassDepth++ > 0)
     {
         g_vrStatistics.nestedPasses += !g_vrReplaying;
@@ -1453,7 +1522,7 @@ static void SetVRSunVertexTransform(VRDrawDecision& decision, const VRShaderInfo
 
 bool VRIsStereoFrame(VRViews& views)
 {
-    if (!g_vrStereo || g_vrSplitScreenFrame || !g_vrViewsLatched || !g_vrViews.valid || g_vrStereoPatchedDraws == 0)
+    if (!g_vrStereo || g_vrSplitScreenFrame || g_vrSceneFrame || !g_vrViewsLatched || !g_vrViews.valid || g_vrStereoPatchedDraws == 0)
         return false;
 
     views = g_vrViews;
@@ -1558,7 +1627,7 @@ static VRDrawRoute RouteVRHudDraw(const VRDrawState& state, bool twoD, bool worl
     VRStatistics& s = g_vrStatistics;
     bool record = !g_vrReplaying;
 
-    if (!state.intoBackBuffer || !g_vrHudPanel || g_vrSplitScreenFrame)
+    if (!state.intoBackBuffer || !g_vrHudPanel || g_vrSplitScreenFrame || g_vrSceneFrame)
         return VRDrawRoute::Draw;
 
     if (g_vrEyeWorldDraws == 0)
@@ -1599,7 +1668,7 @@ static VRDrawRoute RouteVRHudDraw(const VRDrawState& state, bool twoD, bool worl
 
 VRDrawRoute VROnImGui()
 {
-    if (!g_vrHudPanel || g_vrSplitScreenFrame || g_vrEyeWorldDraws == 0)
+    if (!g_vrHudPanel || g_vrSplitScreenFrame || g_vrSceneFrame || g_vrEyeWorldDraws == 0)
         return VRDrawRoute::Draw;
 
     if (g_vrReplaying)
@@ -1641,7 +1710,9 @@ VRDrawDecision VROnDraw(const VRDrawState& state)
         // too, or its sun would slide off the glow.
         bool atInfinity = info->lensFlare || IsVRSkyCameraType(g_vrCameraType);
 
-        if (g_vrStereo)
+        if (g_vrSceneFrame)
+            patch = false;
+        else if (g_vrStereo)
             patch = !g_vrSplitScreenFrame && LatchVRViews() && UpdateVRPatch(atInfinity);
         else if (g_vrDebugEyeOffset != 0.0f)
             patch = UpdateVRPatch(atInfinity);

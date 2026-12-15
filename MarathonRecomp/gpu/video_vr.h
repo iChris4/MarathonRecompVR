@@ -31,10 +31,22 @@ void VRTagResource(GuestBaseTexture* texture, const char* name);
 // from the main camera gives the game's units.
 void VRNotePlayerPosition(float x, float y, float z);
 
+// Guest threads: a game frame begins (Sonicteam::DocMarathonState::Update,
+// paused or not), and the game updates a cutscene this frame
+// (Sonicteam::EventEntityTask::Update) or draws a movie
+// (Sonicteam::MovieObjectWmv::Draw). While one plays, frames that draw the
+// world go on the floating screen, as the game frames them: always for
+// movies, and for cutscenes with [VR] VRCutsceneScreen (their cuts and camera
+// moves are hard to watch around the head).
+void VRBeginGameFrame(bool paused);
+void VRNoteCutscene();
+void VRNoteMovie();
+
 // Render thread: frame boundaries (BeginCommandList, ExecuteCommandList).
 // stereo: the frame is recorded to be drawn again for the right eye, so it is
-// drawn for the left eye (unless split screen holds it flat). hudPanel: the
-// frame's HUD may be drawn apart, into the HUD panel's texture (see VRDrawRoute).
+// drawn for the left eye (unless split screen, a cutscene or a movie keeps it
+// flat). hudPanel: the frame's HUD may be drawn apart, into the HUD panel's
+// texture (see VRDrawRoute).
 void VRBeginRenderFrame(bool stereo, bool hudPanel);
 void VREndRenderFrame();
 
@@ -48,8 +60,9 @@ void VRBeginReplay();
 void VREndReplay();
 
 // Render thread: the markers (RenderCommands::VRSetCamera, VRBeginPass, VREndPass).
+// The frame's first world pass says whether a cutscene or a movie plays.
 void VRProcSetCamera(uint32_t slot);
-void VRProcBeginPass(uint32_t cameraIndex, uint32_t modeFlags, uint32_t passFlags);
+void VRProcBeginPass(uint32_t cameraIndex, uint32_t modeFlags, uint32_t passFlags, bool cutscene, bool movie);
 void VRProcEndPass();
 
 // Render thread: draws are looked at this frame (VR active, [VR] VRDiagnostics
