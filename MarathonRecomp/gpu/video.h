@@ -230,8 +230,10 @@ struct GuestBaseTexture : GuestResource
     uint32_t descriptorIndex = 0;
     RenderTextureLayout layout = RenderTextureLayout::UNKNOWN;
 
-    // VR: the render script buffer it was created for, if any (video_vr.cpp).
+    // VR: the render script buffer it was created for, if any (video_vr.cpp),
+    // and whether it is a surface or a texture made to be drawn or copied into.
     char vrName[32]{};
+    bool vrTarget = false;
 };
 
 // Texture/VolumeTexture

@@ -18,7 +18,9 @@
 #include <cmath>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -334,11 +336,38 @@ void VRParseShaderConstants(GuestShader* shader, const be<uint32_t>* function, u
 
 void VRTagResource(GuestBaseTexture* texture, const char* name)
 {
-    if (texture == nullptr || name == nullptr)
+    if (texture == nullptr)
+        return;
+
+    texture->vrTarget = true;
+
+    if (name == nullptr)
         return;
 
     strncpy(texture->vrName, name, sizeof(texture->vrName) - 1);
     texture->vrName[sizeof(texture->vrName) - 1] = '\0';
+}
+
+uint32_t GetVRLayerCount(const GuestBaseTexture* texture)
+{
+    // Textures the game only reads, and real texture arrays and volumes (the
+    // shadow cascades are drawn into an array's slices), keep one layer.
+    if (texture == nullptr || !texture->vrTarget || texture->type == ResourceType::ArrayTexture || texture->type == ResourceType::VolumeTexture)
+        return 1;
+
+    // Drawn once for both eyes: the shadow maps, the radar map and the
+    // textures of the user passes, which are not drawn from the game camera.
+    std::string_view name = texture->vrName;
+
+    if (name.starts_with("csm") || name.starts_with("radermap") || name.starts_with("user"))
+        return 1;
+
+    // Square and tiny targets are not views of the screen (shadow maps,
+    // environment maps, luminance).
+    if (texture->width == texture->height || texture->width <= 64 || texture->height <= 64)
+        return 1;
+
+    return 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -722,9 +751,38 @@ struct VRStatistics
     // Draws neither through a camera nor 2D (the post-processing filters), by
     // shaders, camera type and target.
     std::unordered_map<std::string, uint32_t> screen;
+
+    // Single-pass stereo's layers (GetVRLayerCount): the surfaces the draws go
+    // into, by name, size, format and layers, with their draws, those drawn
+    // per eye (through a main or reflection camera) and the camera types of
+    // their passes; and the draws and copies the rule would get wrong.
+    struct LayerTarget
+    {
+        uint32_t draws = 0;
+        uint32_t eyeDraws = 0;
+        std::set<std::string> passes;
+    };
+
+    std::unordered_map<std::string, LayerTarget> layerTargets;
+    std::unordered_map<std::string, uint32_t> layerCopies; // "surface -> texture"
+    std::unordered_map<std::string, uint32_t> layerProblems;
 };
 
 static VRStatistics g_vrStatistics;
+
+// The frame timings (VRNoteFrameTimings, from the game thread), summed
+// between the 5 s logs. work: the game thread's time not waiting.
+struct VRTimingTotals
+{
+    uint32_t frames = 0;
+    VRFrameTimings sum;
+    VRFrameTimings max;
+    double work = 0.0;
+    double workMax = 0.0;
+};
+
+static std::mutex g_vrTimingMutex;
+static VRTimingTotals g_vrTimings;
 
 // Textures holding an earlier frame's picture: a frame that reads a texture
 // before it copies into it (StretchRect) reads what an earlier frame left
@@ -745,6 +803,82 @@ static const char* GetVRResourceName(const GuestBaseTexture* texture)
         return "-";
 
     return texture->vrName[0] != '\0' ? texture->vrName : "?";
+}
+
+static std::string GetVRFormatName(RenderFormat format)
+{
+    switch (format)
+    {
+    case RenderFormat::R16G16B16A16_FLOAT: return "RGBA16F";
+    case RenderFormat::B8G8R8A8_UNORM: return "BGRA8";
+    case RenderFormat::R8G8B8A8_UNORM: return "RGBA8";
+    case RenderFormat::R32_FLOAT: return "R32F";
+    case RenderFormat::D32_FLOAT_S8_UINT: return "D32S8";
+    case RenderFormat::D32_FLOAT: return "D32";
+    case RenderFormat::R16G16_FLOAT: return "RG16F";
+    case RenderFormat::R16_UINT: return "R16U";
+    case RenderFormat::R32_UINT: return "R32U";
+    case RenderFormat::R8_UNORM: return "R8";
+    default: return fmt::format("format {}", uint32_t(format));
+    }
+}
+
+// A surface or texture for the layer log: its name, size, format, samples
+// and the layers single-pass stereo would give it. A depth surface drawn into
+// a texture array's slice is that array's.
+static std::string GetVRLayerLabel(const GuestBaseTexture* texture)
+{
+    if (texture == nullptr)
+        return "-";
+
+    std::string label = fmt::format("{} {}x{} {}", GetVRResourceName(texture), texture->width, texture->height, GetVRFormatName(texture->format));
+
+    if (texture->type == ResourceType::RenderTarget || texture->type == ResourceType::DepthStencil)
+    {
+        auto surface = static_cast<const GuestSurface*>(texture);
+
+        if (surface->sampleCount != RenderSampleCount::COUNT_1)
+            label += fmt::format(" x{}", uint32_t(surface->sampleCount));
+
+        if (surface->sliceTexture != nullptr)
+            return label + fmt::format(" in slice {} of {}, {} layer(s)", surface->slice, GetVRResourceName(surface->sliceTexture), GetVRLayerCount(surface->sliceTexture));
+    }
+
+    return label + fmt::format(", {} layer(s)", GetVRLayerCount(texture));
+}
+
+// The layers of what a draw goes into (a depth surface drawn into a texture
+// array's slice: the array's).
+static uint32_t GetVRDrawLayerCount(const GuestSurface* surface)
+{
+    if (surface != nullptr && surface->sliceTexture != nullptr)
+        return GetVRLayerCount(surface->sliceTexture);
+
+    return GetVRLayerCount(surface);
+}
+
+void VRNoteFrameTimings(const VRFrameTimings& t)
+{
+    double work = std::max(0.0, t.gameFrame - t.headsetWait - t.renderThreadWait - t.gpuWait);
+
+    auto add = [](double& sum, double& max, double value)
+        {
+            sum += value;
+            max = std::max(max, value);
+        };
+
+    std::lock_guard lock(g_vrTimingMutex);
+    VRTimingTotals& s = g_vrTimings;
+    s.frames++;
+    add(s.sum.gameFrame, s.max.gameFrame, t.gameFrame);
+    add(s.sum.headsetWait, s.max.headsetWait, t.headsetWait);
+    add(s.sum.renderThreadWait, s.max.renderThreadWait, t.renderThreadWait);
+    add(s.sum.gpuWait, s.max.gpuWait, t.gpuWait);
+    add(s.sum.renderSpan, s.max.renderSpan, t.renderSpan);
+    add(s.sum.renderBusy, s.max.renderBusy, t.renderBusy);
+    add(s.sum.replay, s.max.replay, t.replay);
+    add(s.sum.gpu, s.max.gpu, t.gpu);
+    add(s.work, s.workMax, work);
 }
 
 bool VRIsAnalysingDraws()
@@ -854,6 +988,25 @@ static void LogVRStatistics()
     LOGFN("[VR] Last 5 s: {} frames, {} world passes ({} nested). Draws {}, through a camera {} (perspective {}, of which outside the world passes {}); patched {} ({} outside the world passes).",
         s.frames, s.worldPasses, s.nestedPasses, s.draws, s.cameraDraws, s.perspectiveDraws, s.perspectiveOutside, s.patchedDraws, s.patchedOutside);
 
+    {
+        VRTimingTotals t;
+        {
+            std::lock_guard lock(g_vrTimingMutex);
+            t = g_vrTimings;
+            g_vrTimings = {};
+        }
+
+        if (t.frames != 0)
+        {
+            double n = t.frames;
+
+            LOGFN("[VR] Last 5 s, timings per frame in ms, mean (max): game thread {:.2f} ({:.2f}), waiting for the headset (flat: the window) {:.2f}, for the render thread {:.2f}, "
+                "for the GPU {:.2f}, otherwise busy {:.2f} ({:.2f}). Render thread {:.2f} ({:.2f}), busy {:.2f} ({:.2f}), of which the right eye's replay {:.2f} ({:.2f}). GPU {:.2f} ({:.2f}).",
+                t.sum.gameFrame / n, t.max.gameFrame, t.sum.headsetWait / n, t.sum.renderThreadWait / n, t.sum.gpuWait / n, t.work / n, t.workMax,
+                t.sum.renderSpan / n, t.max.renderSpan, t.sum.renderBusy / n, t.max.renderBusy, t.sum.replay / n, t.max.replay, t.sum.gpu / n, t.max.gpu);
+        }
+    }
+
     if (s.immersiveFrames != 0 || s.flatFrames != 0)
     {
         LOGFN("[VR] Last 5 s, headset: {} frames drawn per eye, {} on the floating screen ({} with several main cameras: split screen; {} with world passes during a cutscene or movie).",
@@ -908,6 +1061,38 @@ static void LogVRStatistics()
 
         for (size_t i = 0; i < screen.size() && i < 32; i++)
             LOGFN("[VR] Last 5 s, draws neither through a camera nor 2D: {} x{}.", screen[i].first, screen[i].second);
+    }
+
+    if (!s.layerTargets.empty())
+    {
+        std::vector<std::pair<std::string, VRStatistics::LayerTarget>> targets(s.layerTargets.begin(), s.layerTargets.end());
+        std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) { return a.second.draws > b.second.draws; });
+
+        for (size_t i = 0; i < targets.size() && i < 32; i++)
+        {
+            const auto& [label, t] = targets[i];
+
+            std::string passes;
+            for (const auto& pass : t.passes)
+                passes += fmt::format("{}{}", passes.empty() ? "" : ", ", pass);
+
+            LOGFN("[VR] Last 5 s, layers: {}: {} draws, {} of them per eye; passes {}.", label, t.draws, t.eyeDraws, passes);
+        }
+
+        std::vector<std::pair<std::string, uint32_t>> copies(s.layerCopies.begin(), s.layerCopies.end());
+        std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+
+        for (size_t i = 0; i < copies.size() && i < 24; i++)
+            LOGFN("[VR] Last 5 s, layers, copy: {} x{}.", copies[i].first, copies[i].second);
+
+        std::vector<std::pair<std::string, uint32_t>> problems(s.layerProblems.begin(), s.layerProblems.end());
+        std::sort(problems.begin(), problems.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+
+        for (size_t i = 0; i < problems.size() && i < 16; i++)
+            LOGFN("[VR] Last 5 s, layers, {} x{}.", problems[i].first, problems[i].second);
+
+        if (problems.empty())
+            LOGN("[VR] Last 5 s, layers: no draw or copy the rule gets wrong.");
     }
 
     for (const auto& [key, count] : s.watched)
@@ -1893,10 +2078,24 @@ VRDrawRoute VROnImGui()
     return VRDrawRoute::Hud;
 }
 
-void VROnTextureCopy(const GuestBaseTexture* texture)
+void VROnTextureCopy(const GuestBaseTexture* texture, const GuestSurface* source)
 {
     if (!g_vrAnalysing || g_vrReplaying || !Config::VRDiagnostics || texture == nullptr)
         return;
+
+    // Single-pass stereo's layers: a copy into fewer layers than the surface
+    // has would lose the right eye's picture.
+    if (source != nullptr)
+    {
+        VRStatistics& s = g_vrStatistics;
+        std::string copy = fmt::format("{} -> {}", GetVRLayerLabel(source), GetVRLayerLabel(texture));
+
+        if (GetVRLayerCount(texture) < GetVRDrawLayerCount(source) && s.layerProblems.size() < 256)
+            s.layerProblems["copies into fewer layers: " + copy]++;
+
+        if (s.layerCopies.size() < 256 || s.layerCopies.find(copy) != s.layerCopies.end())
+            s.layerCopies[copy]++;
+    }
 
     if (g_vrFrameEarlyReads.erase(texture) != 0)
     {
@@ -2028,6 +2227,50 @@ VRDrawDecision VROnDraw(const VRDrawState& state)
 
     // The frame's passes, for the detailed log.
     const char* target = GetVRResourceName(state.renderTarget);
+
+    // Single-pass stereo's layers: what the draw goes into, and whether the
+    // rule would lose an eye (a draw through the game's camera into one layer)
+    // or pair a render target and a depth surface of different layers. HUD
+    // draws go into the HUD panel's texture, which has one layer.
+    {
+        bool eyeDraw = (worldDraw || reflectionDraw) && decision.route != VRDrawRoute::Hud;
+        const char* passName = inPass ? GetVRCameraTypeName(g_vrPassCameraIndex) : "outside";
+
+        for (const GuestSurface* surface : { state.renderTarget, state.depthStencil })
+        {
+            if (surface == nullptr)
+                continue;
+
+            std::string label = GetVRLayerLabel(surface);
+
+            if (s.layerTargets.size() >= 256 && s.layerTargets.find(label) == s.layerTargets.end())
+                continue;
+
+            VRStatistics::LayerTarget& t = s.layerTargets[label];
+            t.draws++;
+            t.eyeDraws += eyeDraw;
+            t.passes.insert(passName);
+        }
+
+        uint32_t colorLayers = state.renderTarget != nullptr ? GetVRDrawLayerCount(state.renderTarget) : 2;
+        uint32_t depthLayers = state.depthStencil != nullptr ? GetVRDrawLayerCount(state.depthStencil) : 2;
+
+        if (s.layerProblems.size() < 256)
+        {
+            if (state.renderTarget != nullptr && state.depthStencil != nullptr && colorLayers != depthLayers)
+            {
+                s.layerProblems[fmt::format("render target and depth of different layers: {} / {} | pass {}",
+                    GetVRLayerLabel(state.renderTarget), GetVRLayerLabel(state.depthStencil), passName)]++;
+            }
+
+            if (eyeDraw && std::min(colorLayers, depthLayers) < 2)
+            {
+                s.layerProblems[fmt::format("draws through the {} camera into one layer: {} / depth {} | pass {} | {}",
+                    GetVRCameraTypeName(g_vrCameraType), GetVRLayerLabel(state.renderTarget), GetVRLayerLabel(state.depthStencil),
+                    passName, GetVRShaderName(state.vertexShader))]++;
+            }
+        }
+    }
 
     // The draws whose look depends on the camera beyond its matrices.
     {

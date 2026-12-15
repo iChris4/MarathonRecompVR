@@ -222,6 +222,21 @@ static Profiler g_presentProfiler;
 static Profiler g_frameFenceProfiler;
 static Profiler g_presentWaitProfiler;
 static Profiler g_swapChainAcquireProfiler;
+static Profiler g_executeWaitProfiler;
+
+// VR timings ([VR] VRDiagnostics): the render thread's for the frame it
+// submitted last, written before the game thread's wait for the submission
+// (g_executedCommandList) ends and read after it, in Video::Present.
+static std::chrono::steady_clock::time_point g_renderFrameStart;
+static std::chrono::steady_clock::time_point g_renderBatchStart;
+static double g_renderBusyMs;
+static double g_renderReplayMs;
+static VRFrameTimings g_renderFrameTimings;
+
+static double GetMillisecondsSince(std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point end)
+{
+    return std::chrono::duration<double, std::milli>(end - start).count();
+}
 
 static bool g_profilerVisible;
 static bool g_profilerWasToggled;
@@ -2783,7 +2798,9 @@ void Video::Present()
 
     g_renderQueue.enqueue(RenderCommands::ExecuteCommandList{});
 
+    g_executeWaitProfiler.Begin();
     g_executedCommandList.wait(false);
+    g_executeWaitProfiler.End();
     g_executedCommandList = false;
 
     // Exclude GPU waits from CPU frame time
@@ -2812,11 +2829,14 @@ void Video::Present()
     g_frame = g_nextFrame;
     g_nextFrame = (g_frame + 1) % NUM_FRAMES;
 
+    double gpuWaitMs = 0.0;
+
     if (g_commandListStates[g_frame])
     {
         g_frameFenceProfiler.Begin();
         g_queue->waitForCommandFence(g_commandFences[g_frame].get());
         g_frameFenceProfiler.End();
+        gpuWaitMs = g_frameFenceProfiler.value;
         g_commandListStates[g_frame] = false;
 
         // Update the GPU profiler with the results from the timestamps of the frame.
@@ -2883,6 +2903,23 @@ void Video::Present()
 
     g_cpuFrameProfiler.Resume();
     g_presentProfiler.Reset();
+
+    // VR: the frame's timings, for the log (from the second present: the first
+    // has no previous one). Flat, the wait for the headset is the window's,
+    // and the time otherwise busy includes the FPS limiter.
+    static bool s_presentedBefore;
+    bool presentedBefore = std::exchange(s_presentedBefore, true);
+
+    if (Config::VRDiagnostics && presentedBefore)
+    {
+        VRFrameTimings timings = g_renderFrameTimings;
+        timings.gameFrame = g_presentProfiler.value;
+        timings.headsetWait = g_presentWaitProfiler.value;
+        timings.renderThreadWait = g_executeWaitProfiler.value;
+        timings.gpuWait = gpuWaitMs;
+        timings.gpu = g_gpuFrameProfiler.value;
+        VRNoteFrameTimings(timings);
+    }
 }
 
 void Video::BeginCpuFrame()
@@ -3522,10 +3559,14 @@ static void ReplayVRCommands();
 // Draws the recorded frame again from the state it began in: the right eye.
 static void ReplayVRFrame()
 {
+    auto start = std::chrono::steady_clock::now();
+
     RestoreVRFrameStart();
     VRBeginReplay();
     ReplayVRCommands();
     VREndReplay();
+
+    g_renderReplayMs += GetMillisecondsSince(start, std::chrono::steady_clock::now());
 }
 
 // VR: the end of a frame. A frame that drew the world through the headset's
@@ -3674,12 +3715,25 @@ static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
 
     g_commandListStates[g_frame] = true;
 
+    // VR timings: the render thread's for this frame (its busy time from here
+    // on counts towards the next).
+    {
+        auto now = std::chrono::steady_clock::now();
+        g_renderFrameTimings.renderSpan = g_renderFrameStart != std::chrono::steady_clock::time_point{} ? GetMillisecondsSince(g_renderFrameStart, now) : 0.0;
+        g_renderFrameTimings.renderBusy = g_renderBusyMs + GetMillisecondsSince(g_renderBatchStart, now);
+        g_renderFrameTimings.replay = g_renderReplayMs;
+        g_renderBusyMs = 0.0;
+        g_renderBatchStart = now;
+    }
+
     g_executedCommandList = true;
     g_executedCommandList.notify_one();
 }
 
 static void ProcRenderCommand(const RenderCommands::BeginCommandList& cmd)
 {
+    g_renderFrameStart = std::chrono::steady_clock::now();
+    g_renderReplayMs = 0.0;
     g_renderFrame = g_frame;
     DestructTempResources();
     BeginCommandList();
@@ -3857,10 +3911,10 @@ static void SetSurface(uint32_t index, GuestSurface* surface)
 
 static void ProcRenderCommand(const RenderCommands::StretchRect& args)
 {
-    VROnTextureCopy(args.texture);
-
     const bool isDepthStencil = (args.flags & 0x4) != 0;
     const auto surface = isDepthStencil ? g_depthStencil : g_renderTarget;
+
+    VROnTextureCopy(args.texture, surface);
 
     // Already rendered into the destination slice, so only the texture slots need rebinding.
     if (surface->sliceTexture == args.texture && surface->slice == args.destSliceOrFace)
@@ -5093,6 +5147,7 @@ static HostThread g_renderThread("Render Thread", []
         while (true)
         {
             size_t count = g_renderQueue.wait_dequeue_bulk(commands, std::size(commands));
+            g_renderBatchStart = std::chrono::steady_clock::now();
 
             if (ctx == nullptr)
                 ctx = std::make_unique<GuestThreadContext>(0);
@@ -5104,6 +5159,8 @@ static HostThread g_renderThread("Render Thread", []
 
                 std::visit([](const auto& cmd) { ProcRenderCommand(cmd); }, commands[i]);
             }
+
+            g_renderBusyMs += GetMillisecondsSince(g_renderBatchStart, std::chrono::steady_clock::now());
         }
     });
 

@@ -142,9 +142,42 @@ VRDrawRoute VROnImGui();
 // Render thread, for [VR] VRDiagnostics: the game copies a surface into a
 // texture (StretchRect), and a resource is destroyed. The log lists the
 // textures a frame reads before it copies into them, which hold an earlier
-// frame's picture (and in the right eye's replay, the left eye's).
-void VROnTextureCopy(const GuestBaseTexture* texture);
+// frame's picture (and in the right eye's replay, the left eye's), and the
+// copies single-pass stereo's layers would get wrong (GetVRLayerCount).
+void VROnTextureCopy(const GuestBaseTexture* texture, const GuestSurface* source);
 void VRForgetResource(const void* resource);
+
+// Single-pass stereo (to come): the layers a render target, a depth surface or
+// a texture the game copies surfaces into would get, one per eye or one for
+// both eyes. [VR] VRDiagnostics checks the rule on the game's draws and
+// copies first (the 5 s log's "layers" lines).
+uint32_t GetVRLayerCount(const GuestBaseTexture* texture);
+
+// The game thread, at the end of each Video::Present with [VR] VRDiagnostics:
+// the frame's timings in milliseconds, for the 5 s log. They are the baseline
+// single-pass stereo is measured against.
+struct VRFrameTimings
+{
+    // The game thread: between its presents, and its waits for the headset
+    // (xrWaitFrame, in VR::BeginFrame), for the render thread to submit the
+    // frame, and for the GPU to finish an older frame.
+    double gameFrame = 0.0;
+    double headsetWait = 0.0;
+    double renderThreadWait = 0.0;
+    double gpuWait = 0.0;
+
+    // The render thread: from the frame's start to its submission, the time it
+    // spent processing commands (not waiting for them), and of that the right
+    // eye's replay.
+    double renderSpan = 0.0;
+    double renderBusy = 0.0;
+    double replay = 0.0;
+
+    // The GPU on a frame's command list (the last one measured).
+    double gpu = 0.0;
+};
+
+void VRNoteFrameTimings(const VRFrameTimings& timings);
 
 // Applies the current draw's patch to a copy of the vertex constants (guest byte order).
 void VRPatchVertexConstants(uint32_t* constants);

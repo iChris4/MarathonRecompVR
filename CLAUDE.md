@@ -293,6 +293,8 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
   - each new frame structure, at most one every 5 s: the passes in order, with camera type, target, draw counts, checks and their first 3 post-processing pixel shaders;
   - every 5 s: the named render targets the draws through a camera read (by shaders, camera type and target), a sample of the lens flare and balloon icon draws (vertices and matrices), and the first reflection camera against the last main camera;
   - every 5 s: the textures a frame reads before it copies into them (`VROnTextureCopy`, called by `StretchRect`), with their readers, the frames since their last copy and whether the frame copies into them later; and the draws neither through a camera nor 2D (the post-processing), by shaders, camera type and target.
+  - every 5 s: the frame timings, mean and max. The game thread's frame, its waits (for the headset, or flat the window; for the render thread's submission; for the GPU) and the rest. The render thread's span from the frame's start to its submission, its busy time, and of that the right eye's replay. The GPU's time on a frame's command list. `Video::Present` hands them over at its end (`VRNoteFrameTimings`).
+  - every 5 s: single-pass stereo's layers, a dry run of `GetVRLayerCount`. Each surface the draws go into, with its name, size, format, samples and the layers it would get, its draws, those drawn per eye (through a main or reflection camera) and its passes. Each `StretchRect` copy, surface → texture. Flagged: per-eye draws into one layer, a render target and depth of different layers, and copies into fewer layers.
   - Only the samplers a pixel shader declares count as read (`VRShaderInfo::samplers`).
   - The post-processing logs label a shader with its file and the first 8 hex digits of its hash, as in `vr_shader_constants.txt`. A shader found in several `.fxo` files carries one of their names: the plain copy `62573AB4` is listed under `BurnoutBlurFilter.fxo`.
 - `patches/debug_patches.cpp` (`Player::Object::Update`) feeds the player's position to the logs.
@@ -425,7 +427,48 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 - the title screen's movies on the floating screen, White Acropolis per eye with the HUD panel, at 60 fps (300 new frames per 5 s, out of 451 headset frames);
 - it builds with the option on and off, and the flat title screen is unchanged on D3D12 and on Vulkan.
 
-Phases 1 to 7 are done. Single-pass stereo, the mask of the area the lenses hide, and foveation get a plan of their own.
+Phases 1 to 7 are done. The mask of the area the lenses hide and foveation get a plan of their own.
+
+### Single-pass stereo (in progress)
+The plan is at `~/.claude/plans/humble-frolicking-chipmunk-of-1f05c1e0-62b9-4440-8ed2-196608216769.md`. In short:
+- every shader gets a stereo variant;
+- targets get one layer per eye;
+- one draw covers both eyes;
+- the `VRSinglePass` option is in the VR tab, off by default, and replay stays as the fallback.
+
+Its phases:
+- **Phase 0:** timings and a layer dry run, in the `VRDiagnostics` log.
+- **Phase 1:** plume's layered rendering.
+- **Phase 2:** the stereo shader variants.
+- **Phase 3:** the layered renderer and the option.
+- **Phase 4:** measurements and optimisations.
+
+**Layer rule** (`GetVRLayerCount`, `video_vr.cpp`):
+- **1 layer:**
+  - textures the game only reads, texture arrays and volumes (the shadow cascades are drawn into the slices of the `csm` array);
+  - the names `csm*`, `radermap*` and `user*`;
+  - square targets, and targets of 64 px or less.
+- **2 layers:** every other surface, and every texture made to be drawn or copied into (`GuestBaseTexture::vrTarget`, set by `VRTagResource`).
+
+**Phase 0** is committed. It builds with the option on and off, and the flat title screen is unchanged. It was checked in a headset session on SteamVR with the PS VR2 (Vulkan, 4916×2766 eye images), through Wave Ocean A and B, Aquatic Base A and B, Kingdom Valley A–D and Soleanna.
+
+**The replay baseline**, averaged over the 361 blocks of 5 s drawn per eye:
+- the game thread: 16.7 ms frames (60 fps everywhere), of which 10.6 ms waiting for the headset and about 4 ms working (Soleanna 6.9);
+- the render thread: busy 2.4 ms a frame, of which the right eye's replay 0.7 ms (Soleanna 4.7 and 1.4);
+- the GPU: 7.8 ms a frame for both eyes (Kingdom Valley about 10, peaks near 14).
+
+Nothing is the limit: the headset paces the game.
+
+**What the layer log found:** the rule holds.
+- The world passes (`main`, `mainpsi`, `mainsky`) draw into the unnamed MSAA HDR surface and its depth.
+- The reflection passes draw into `reflection0` and `depthstencil_1_4`.
+- The `mainxp`, `mainoc`, `mainglare` and `mainafterpp` passes draw into `framebuffer0`.
+- All of these get 2 layers.
+- `light0`–`light3` draw into the slices of the `csm` array, 8192², which keeps 1 layer.
+- The bloom chain and the back buffer are drawn outside the passes.
+- Every copy keeps its layers.
+
+The only flag is a harmless one. The orthographic `radermap` pass draws the radar into the MSAA HDR surface, which is copied into the 983×983 `radermap` texture (1 layer). Both layers would hold the same radar, so copying layer 0 loses nothing.
 
 ### Workflow
 Each phase ends with these steps:
