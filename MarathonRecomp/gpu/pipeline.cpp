@@ -192,6 +192,7 @@ std::unique_ptr<RenderPipeline> CreateGraphicsPipeline(const PipelineState& pipe
 
     desc.inputSlots = inputSlots;
     desc.inputSlotsCount = inputSlotCount;
+    desc.viewportCount = GetVRViewportCount();
 
     auto pipeline = Video::GetRenderDevice()->createGraphicsPipeline(desc);
 

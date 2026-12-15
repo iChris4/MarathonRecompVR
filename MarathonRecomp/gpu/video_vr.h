@@ -43,11 +43,13 @@ void VRNoteCutscene();
 void VRNoteMovie();
 
 // Render thread: frame boundaries (BeginCommandList, ExecuteCommandList).
-// stereo: the frame is recorded to be drawn again for the right eye, so it is
-// drawn for the left eye (unless split screen, a cutscene or a movie keeps it
-// flat). hudPanel: the frame's HUD may be drawn apart, into the HUD panel's
-// texture (see VRDrawRoute).
-void VRBeginRenderFrame(bool stereo, bool hudPanel);
+// stereo: the frame is drawn per eye for the headset (unless split screen, a
+// cutscene or a movie keeps it flat): for the left eye, then again from its
+// recording for the right eye, or for both eyes at once (singlePass).
+// hudPanel: the frame's HUD may be drawn apart, into the HUD panel's texture
+// (see VRDrawRoute). singlePass: single-pass stereo draws both eyes at once, in
+// the headset or for [VR] VRDebugSinglePass's desktop test.
+void VRBeginRenderFrame(bool stereo, bool hudPanel, bool singlePass);
 void VREndRenderFrame();
 
 // Render thread, at the frame's end: the frame was drawn for the left eye
@@ -58,6 +60,9 @@ bool VRIsStereoFrame(VRViews& views);
 // Render thread: around the right eye's replay of the frame.
 void VRBeginReplay();
 void VREndReplay();
+
+// Render thread, single-pass stereo: the frame went to the headset per eye.
+void VRNoteImmersiveFrame();
 
 // Render thread: the markers (RenderCommands::VRSetCamera, VRBeginPass, VREndPass).
 // The frame's first world pass says whether a cutscene or a movie plays.
@@ -116,22 +121,54 @@ enum class VRDrawRoute
 
 struct VRDrawDecision
 {
-    // The vertex constants must be uploaded patched (VRPatchVertexConstants on
-    // a copy), and the clip plane (VRPatchClipPlane), if enabled.
-    bool patch = false;
+    // Each eye the draw reaches: the eye of the pass being drawn (frame
+    // replay), or in single-pass stereo the left eye, then the right.
+    struct Eye
+    {
+        // The vertex constants must be uploaded patched (VRPatchVertexConstants
+        // on a copy), and the clip plane (VRPatchClipPlane), if enabled.
+        bool patch = false;
 
-    // DrawPrimitiveUP: the first two floats of each vertex become
-    // (x * m[0] + y * m[1] + m[2], x * m[3] + y * m[4] + m[5]) for this eye.
-    // The quads placed on the screen around a point of the world (the enemies'
-    // gauges, the icons over people's heads) are offset from it in screen
-    // axes: they turn with the eye and keep the size the game's field of view
-    // gives them. The sun's glow is shaped as the sky around the sun looks
-    // from the eye instead.
-    bool transformVertices = false;
-    float vertexTransform[6]{};
+        // Not drawn for this eye: the lens flare's elements but its glow, and
+        // the glow while the sun is outside the eye's view.
+        bool skip = false;
+
+        // DrawPrimitiveUP: the first two floats of each vertex become
+        // (x * m[0] + y * m[1] + m[2], x * m[3] + y * m[4] + m[5]) for this eye.
+        // The quads placed on the screen around a point of the world (the
+        // enemies' gauges, the icons over people's heads) are offset from it in
+        // screen axes: they turn with the eye and keep the size the game's field
+        // of view gives them. The sun's glow is shaped as the sky around the sun
+        // looks from the eye instead.
+        bool transformVertices = false;
+        float vertexTransform[6]{};
+    };
+
+    Eye eyes[2];
+
+    // Single-pass stereo: the eyes differ in their vertices or in whether they
+    // are drawn, so the draw is made once per eye.
+    bool eachEye = false;
 
     VRDrawRoute route = VRDrawRoute::Draw;
 };
+
+// Single-pass stereo: how a draw reaches the eyes.
+enum class VRStereoDraw
+{
+    // Once, for the left eye, into layer 0: targets with one layer.
+    LeftEye,
+
+    // Once with two instances, odd ones drawing the right eye.
+    BothEyes,
+
+    // Once per eye (VRDrawDecision::eachEye).
+    EachEye
+};
+
+// Render thread, [VR] VRDiagnostics: a draw of a single-pass stereo frame, and
+// whether its render target and depth surface have different layer counts.
+void VRNoteStereoDraw(VRStereoDraw draw, bool layerMismatch);
 
 // Render thread: every draw, before its state is flushed, while VRIsAnalysingDraws.
 VRDrawDecision VROnDraw(const VRDrawState& state);
@@ -147,10 +184,11 @@ VRDrawRoute VROnImGui();
 void VROnTextureCopy(const GuestBaseTexture* texture, const GuestSurface* source);
 void VRForgetResource(const void* resource);
 
-// Single-pass stereo (to come): the layers a render target, a depth surface or
-// a texture the game copies surfaces into would get, one per eye or one for
-// both eyes. [VR] VRDiagnostics checks the rule on the game's draws and
-// copies first (the 5 s log's "layers" lines).
+// Single-pass stereo: the layers a render target, a depth surface or a texture
+// the game copies surfaces into gets, one per eye or one for both eyes. Its
+// type, size, name (VRTagResource) and vrTarget must be set. [VR]
+// VRDiagnostics checks the rule on the game's draws and copies (the 5 s log's
+// "layers" lines).
 uint32_t GetVRLayerCount(const GuestBaseTexture* texture);
 
 // The game thread, at the end of each Video::Present with [VR] VRDiagnostics:
@@ -179,9 +217,10 @@ struct VRFrameTimings
 
 void VRNoteFrameTimings(const VRFrameTimings& timings);
 
-// Applies the current draw's patch to a copy of the vertex constants (guest byte order).
-void VRPatchVertexConstants(uint32_t* constants);
+// Applies the current draw's patch for its eye (VRDrawDecision::eyes) to a copy
+// of the vertex constants (guest byte order).
+void VRPatchVertexConstants(uint32_t* constants, uint32_t eye);
 
-// Applies the current draw's patch to a copy of the clip plane (in clip space,
-// so that the patched positions are clipped where the game's were).
-void VRPatchClipPlane(float* plane);
+// Applies the current draw's patch for its eye to a copy of the clip plane (in
+// clip space, so that the patched positions are clipped where the game's were).
+void VRPatchClipPlane(float* plane, uint32_t eye);

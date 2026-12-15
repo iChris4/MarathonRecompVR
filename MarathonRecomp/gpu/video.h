@@ -106,8 +106,9 @@ extern TextureDescriptorAllocator g_textureDescriptorAllocator;
 extern std::unique_ptr<RenderDescriptorSet> g_textureDescriptorSet;
 
 // VR single-pass stereo (see shader_common.h), decided at device creation
-// before any shader or texture view exists: every shader comes from its
-// stereo variant, which reads 2D textures as arrays.
+// before any shader, texture or pipeline exists: every shader comes from its
+// stereo variant, which reads 2D textures as arrays, and draws both eyes at
+// once into targets with a layer per eye.
 #ifdef MARATHON_RECOMP_OPENXR
 extern bool g_vrSinglePass;
 #else
@@ -121,6 +122,13 @@ inline RenderTextureViewDimension GetShaderViewDimension(RenderTextureViewDimens
 {
     return g_vrSinglePass && dimension == RenderTextureViewDimension::TEXTURE_2D ?
         RenderTextureViewDimension::TEXTURE_2D_ARRAY : dimension;
+}
+
+// The viewports (and scissor rectangles) every pipeline takes: one per eye
+// while single-pass stereo is on, the vertex shaders choosing their eye's.
+inline uint32_t GetVRViewportCount()
+{
+    return g_vrSinglePass ? 2 : 1;
 }
 
 struct GuestSamplerState
@@ -252,6 +260,10 @@ struct GuestBaseTexture : GuestResource
     // and whether it is a surface or a texture made to be drawn or copied into.
     char vrName[32]{};
     bool vrTarget = false;
+
+    // VR single-pass stereo: its layers, one per eye or one for both
+    // (GetVRLayerCount). One otherwise.
+    uint32_t layerCount = 1;
 };
 
 // Texture/VolumeTexture

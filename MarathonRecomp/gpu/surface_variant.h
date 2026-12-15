@@ -11,6 +11,7 @@ struct SurfaceVariant
     uint32_t guestFormat = 0;
     RenderSampleCounts sampleCount = RenderSampleCount::COUNT_1;
     RenderFormat format = RenderFormat::UNKNOWN;
+    uint32_t layerCount = 1; // VR single-pass stereo: one per eye, or one for both.
     std::unique_ptr<RenderTexture> textureHolder;
     std::unique_ptr<RenderTextureView> textureView;
     uint32_t descriptorIndex = 0;
@@ -29,8 +30,8 @@ struct SurfaceVariant
 
 extern const char* g_surfaceCreationName;
 
-RenderTextureDesc MakeSurfaceTextureDesc(uint32_t width, uint32_t height, RenderFormat format, RenderSampleCounts sampleCount);
-SurfaceVariant* AcquireSurfaceVariant(uint32_t base, uint32_t width, uint32_t height, uint32_t guestFormat, RenderSampleCounts sampleCount, bool& created);
+RenderTextureDesc MakeSurfaceTextureDesc(uint32_t width, uint32_t height, RenderFormat format, RenderSampleCounts sampleCount, uint32_t layerCount = 1);
+SurfaceVariant* AcquireSurfaceVariant(uint32_t base, uint32_t width, uint32_t height, uint32_t guestFormat, RenderSampleCounts sampleCount, uint32_t layerCount, bool& created);
 bool ReleaseSurfaceVariant(SurfaceVariant* variant);
 void PurgeSurfaceVariantFramebuffers();
 void PropagateDeferredClear(GuestSurface* renderTarget, GuestSurface* depthStencil, const RenderCommands::Clear& args);

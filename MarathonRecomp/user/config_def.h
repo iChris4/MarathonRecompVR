@@ -133,14 +133,19 @@ CONFIG_DEFINE_LOCALISED("VR", bool, VRLockPitch, false, false);
 // them, instead of around the player (movies always do).
 CONFIG_DEFINE_LOCALISED("VR", bool, VRCutsceneScreen, true, false);
 
+// Single-pass stereo: both eyes drawn at once, into targets with a layer per
+// eye, instead of the frame being drawn again for the right eye (applied at
+// start-up).
+CONFIG_DEFINE_LOCALISED("VR", bool, VRSinglePass, false, true);
+
 // VR diagnostics, only written to config.toml by hand: the camera and pass
 // logs and vr_shader_constants.txt; the desktop stereo test, swinging the
 // world's cameras sideways by this many game units (flat only); the desktop
 // replay test, drawing each frame a second time over itself from its
 // recording, as for the right eye, with its HUD drawn apart and laid back
-// over it, as for the HUD panel (flat only); the single-pass stereo shader
-// test, every shader from its stereo variant and every 2D view an array view,
-// drawing the left eye (applied at start-up).
+// over it, as for the HUD panel (flat only); the single-pass stereo desktop
+// test, drawing both eyes' layers, the window showing the right eye's and
+// the eye offset test moving only that eye (flat only, applied at start-up).
 CONFIG_DEFINE_HIDDEN("VR", bool, VRDiagnostics, false, false);
 CONFIG_DEFINE_HIDDEN("VR", float, VRDebugEyeOffset, 0.0f, false);
 CONFIG_DEFINE_HIDDEN("VR", bool, VRDebugReplay, false, false);

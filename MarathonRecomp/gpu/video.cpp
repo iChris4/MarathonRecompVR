@@ -336,19 +336,21 @@ static VRFrameResult g_vrFrameResult;
 static bool g_vrRecording;
 static std::vector<RenderCommand> g_vrRecordedCommands;
 
-// VR: the draw being made has its vertex constants patched, and the constants
-// bound were patched (so the next draw must upload its own).
-static bool g_vrPatchDraw;
+// VR: the draw being made (VRDrawDecision): for each eye it reaches, the patch
+// of its vertex constants and the transform of its DrawPrimitiveUP vertices.
+// The constants bound were patched, or are a block per eye (so the next draw
+// must upload its own).
+static VRDrawDecision g_vrDraw;
 static bool g_vrPatchedConstantsBound;
 
 // VR: the same for the clip plane (in the shared constants), when enabled.
 static bool g_vrPatchClipPlane;
 static bool g_vrPatchedClipPlaneBound;
 
-// VR: the eye's transform of the vertices of the DrawPrimitiveUP being made
-// (VRDrawDecision::vertexTransform).
-static bool g_vrTransformVertices;
-static float g_vrVertexTransform[6];
+// VR single-pass stereo: the draw being made uploads a block of vertex
+// constants per eye, each patched for its eye (VR_STEREO_SHARED_VERTEX_CONSTANTS
+// unset), instead of one for both.
+static bool g_vrConstantBlockPerEye;
 
 // VR: the HUD panel's texture (see VRDrawRoute in video_vr.h). In frames drawn
 // per eye, the game's 2D and ImGui are drawn into it once, premultiplied by
@@ -386,6 +388,42 @@ static void SetHostTextureDescriptor(uint32_t descriptorIndex, RenderTexture* te
     }
 
     g_textureDescriptorSet->setTexture(descriptorIndex, texture, RenderTextureLayout::SHADER_READ, view.get());
+}
+
+// The viewport and scissor of a host draw: in single-pass stereo, one per eye
+// (every pipeline has two), both the same.
+static void SetHostViewport(RenderCommandList* commandList, const RenderViewport& viewport)
+{
+    const RenderViewport viewports[] = { viewport, viewport };
+    commandList->setViewports(viewports, GetVRViewportCount());
+}
+
+static void SetHostScissor(RenderCommandList* commandList, const RenderRect& scissorRect)
+{
+    const RenderRect scissorRects[] = { scissorRect, scissorRect };
+    commandList->setScissors(scissorRects, GetVRViewportCount());
+}
+
+// A host pipeline: in single-pass stereo, with a viewport per eye.
+static std::unique_ptr<RenderPipeline> CreateHostPipeline(RenderGraphicsPipelineDesc desc)
+{
+    desc.viewportCount = GetVRViewportCount();
+    return g_device->createGraphicsPipeline(desc);
+}
+
+// The instances of a host draw into a target of this many layers: in
+// single-pass stereo, one per layer (the host shaders draw instance i into
+// layer i, and read their source's layer i or its last).
+static uint32_t GetVRHostInstanceCount(uint32_t layerCount)
+{
+    return g_vrSinglePass ? std::clamp(layerCount, 1u, 2u) : 1;
+}
+
+// The layers a surface's draws go into: its texture's, or one for an array
+// texture's slice.
+static uint32_t GetVRSurfaceLayerCount(const GuestSurface* surface)
+{
+    return surface->sliceTexture != nullptr ? 1 : surface->layerCount;
 }
 
 static std::unique_ptr<RenderBuffer> g_conditionalSurveyBuffer;
@@ -583,7 +621,9 @@ static ankerl::unordered_dense::set<GuestSurface*> g_pendingResolves;
 
 static bool CanRenderToSlice(const GuestSurface* surface, const GuestTexture* texture)
 {
+    // Single-pass stereo: a surface with a layer per eye keeps them.
     return texture->type == ResourceType::ArrayTexture &&
+        surface->layerCount == 1 &&
         RenderFormatIsDepth(surface->format) &&
         surface->sampleCount == RenderSampleCount::COUNT_1 &&
         surface->format == texture->format &&
@@ -1104,16 +1144,16 @@ static void CreateImGuiBackend()
     pipelineDesc.inputElementsCount = std::size(inputElements);
     pipelineDesc.inputSlots = &inputSlot;
     pipelineDesc.inputSlotsCount = 1;
-    g_imPipeline = g_device->createGraphicsPipeline(pipelineDesc);
+    g_imPipeline = CreateHostPipeline(pipelineDesc);
 
     pipelineDesc.renderTargetBlend[0].dstBlend = RenderBlend::ONE;
-    g_imAdditivePipeline = g_device->createGraphicsPipeline(pipelineDesc);
+    g_imAdditivePipeline = CreateHostPipeline(pipelineDesc);
 
     // VR: into the HUD panel's texture, where alpha is coverage, additive
     // drawing leaves it as it is.
     pipelineDesc.renderTargetBlend[0].srcBlendAlpha = RenderBlend::ZERO;
     pipelineDesc.renderTargetBlend[0].dstBlendAlpha = RenderBlend::ONE;
-    g_imHudAdditivePipeline = g_device->createGraphicsPipeline(pipelineDesc);
+    g_imHudAdditivePipeline = CreateHostPipeline(pipelineDesc);
 }
 
 static void CheckSwapChain()
@@ -1210,7 +1250,10 @@ static void BeginCommandList()
 
             Video::WaitForGPU(); // Fine to wait for GPU, this'll only happen during resize.
 
-            g_intermediaryBackBufferTexture = g_device->createTexture(RenderTextureDesc::Texture2D(width, height, 1, BACKBUFFER_FORMAT, RenderTextureFlag::RENDER_TARGET));
+            // Single-pass stereo: a layer per eye.
+            RenderTextureDesc intermediaryDesc = RenderTextureDesc::Texture2D(width, height, 1, BACKBUFFER_FORMAT, RenderTextureFlag::RENDER_TARGET);
+            intermediaryDesc.arraySize = g_vrSinglePass ? 2 : 1;
+            g_intermediaryBackBufferTexture = g_device->createTexture(intermediaryDesc);
             SetHostTextureDescriptor(g_intermediaryBackBufferTextureDescriptorIndex, g_intermediaryBackBufferTexture.get(), BACKBUFFER_FORMAT, g_intermediaryBackBufferTextureView);
 
             g_intermediaryBackBufferTextureWidth = width;
@@ -1263,6 +1306,7 @@ static void BeginCommandList()
         g_backBuffer->texture = g_backBuffer->textureHolder.get();
     }
 
+    g_backBuffer->layerCount = g_backBuffer->texture != nullptr && g_backBuffer->texture == g_intermediaryBackBufferTexture.get() && g_vrSinglePass ? 2 : 1;
     g_backBuffer->layout = RenderTextureLayout::UNKNOWN;
 
     for (size_t i = 0; i < 16; i++)
@@ -1570,23 +1614,26 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     }
 
 #ifdef MARATHON_RECOMP_OPENXR
-    // Single-pass stereo: every shader from its stereo variant, and every 2D
-    // view an array view, decided before any of them exists. For now only
-    // [VR] VRDebugSinglePass's test turns it on, drawing the left eye.
-    if (Config::VRDebugSinglePass)
+    // Single-pass stereo: every shader from its stereo variant, every 2D view
+    // an array view, and a layer per eye in the targets the game draws its
+    // view into, decided before any of them exists. In the headset with
+    // [VR] VRSinglePass; flat with [VR] VRDebugSinglePass's desktop test.
+    if (VR::IsActive() ? Config::VRSinglePass : Config::VRDebugSinglePass)
     {
         const size_t stereoCacheSize = (g_backend == Backend::VULKAN) ?
             g_stereoSpirvCacheDecompressedSize : g_stereoDxilCacheDecompressedSize;
 
         if (!g_capabilities.vertexShaderLayerAndViewport)
-            LOGN_WARNING("[VR] Single-pass stereo off: vertex shaders cannot choose the render target layer.");
+            LOGN_WARNING("[VR] Single-pass stereo off: vertex shaders cannot choose the render target layer. Each frame is drawn twice instead.");
         else if (stereoCacheSize == 0)
-            LOGN_WARNING("[VR] Single-pass stereo off: the build has no stereo shaders.");
+            LOGN_WARNING("[VR] Single-pass stereo off: the build has no stereo shaders. Each frame is drawn twice instead.");
         else
             g_vrSinglePass = true;
 
-        if (g_vrSinglePass)
-            LOGN("[VR] Single-pass stereo on (the left eye, for [VR] VRDebugSinglePass).");
+        if (g_vrSinglePass && VR::IsActive())
+            LOGN("[VR] Single-pass stereo on: both eyes are drawn at once.");
+        else if (g_vrSinglePass)
+            LOGN("[VR] Single-pass stereo on, for [VR] VRDebugSinglePass: the window shows the right eye's layer.");
     }
 #endif
 
@@ -1716,7 +1763,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     pipelineLayoutBuilder.addDescriptorSet(descriptorSetBuilder);
 
     RenderBufferDesc conditionalSurveyBufferDesc;
-    conditionalSurveyBufferDesc.size = CONDITIONAL_SURVEY_MAX * sizeof(uint32_t);
+    conditionalSurveyBufferDesc.size = CONDITIONAL_SURVEY_MAX * sizeof(uint32_t) * (g_vrSinglePass ? 2 : 1); // Single-pass stereo: a slot per eye.
     conditionalSurveyBufferDesc.heapType = RenderHeapType::DEFAULT;
     conditionalSurveyBufferDesc.flags = RenderBufferFlag::STORAGE | RenderBufferFlag::UNORDERED_ACCESS;
     g_conditionalSurveyBuffer = g_device->createBuffer(conditionalSurveyBufferDesc);
@@ -1759,7 +1806,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     desc.depthEnabled = true;
     desc.depthWriteEnabled = true;
     desc.depthTargetFormat = RenderFormat::D32_FLOAT_S8_UINT;
-    g_copyDepthPipeline = g_device->createGraphicsPipeline(desc);
+    g_copyDepthPipeline = CreateHostPipeline(desc);
 
     g_resolveMsaaColorShaders[0] = CREATE_SHADER_STEREO(resolve_msaa_color_2x);
     g_resolveMsaaColorShaders[1] = CREATE_SHADER_STEREO(resolve_msaa_color_4x);
@@ -1789,7 +1836,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
         desc.depthEnabled = true;
         desc.depthWriteEnabled = true;
         desc.depthTargetFormat = RenderFormat::D32_FLOAT_S8_UINT;
-        g_resolveMsaaDepthPipelines[i] = g_device->createGraphicsPipeline(desc);
+        g_resolveMsaaDepthPipelines[i] = CreateHostPipeline(desc);
     }
 
     CreateReplacementShaders();
@@ -1804,7 +1851,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     desc.renderTargetFormat[0] = BACKBUFFER_FORMAT;
     desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
     desc.renderTargetCount = 1;
-    g_gammaCorrectionPipeline = g_device->createGraphicsPipeline(desc);
+    g_gammaCorrectionPipeline = CreateHostPipeline(desc);
 
     // VR: lays the HUD panel's texture (premultiplied) back over the back buffer.
     desc = {};
@@ -1820,7 +1867,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     desc.renderTargetBlend[0].dstBlendAlpha = RenderBlend::ONE;
     desc.renderTargetBlend[0].blendOpAlpha = RenderBlendOperation::ADD;
     desc.renderTargetCount = 1;
-    g_vrHudCompositePipeline = g_device->createGraphicsPipeline(desc);
+    g_vrHudCompositePipeline = CreateHostPipeline(desc);
 
 #ifdef MARATHON_RECOMP_OPENXR
     if (VR::IsActive())
@@ -1834,7 +1881,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
         desc.renderTargetFormat[0] = VR::GetImageFormat();
         desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
         desc.renderTargetCount = 1;
-        g_vrHudOutputPipeline = g_device->createGraphicsPipeline(desc);
+        g_vrHudOutputPipeline = CreateHostPipeline(desc);
 
         auto outputShader = CREATE_SHADER_STEREO(xr_output_ps);
 
@@ -1845,7 +1892,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
         desc.renderTargetFormat[0] = VR::GetImageFormat();
         desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
         desc.renderTargetCount = 1;
-        g_vrOutputPipeline = g_device->createGraphicsPipeline(desc);
+        g_vrOutputPipeline = CreateHostPipeline(desc);
 
         auto mirrorShader = CREATE_SHADER_STEREO(xr_blit_ps);
 
@@ -1856,7 +1903,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
         desc.renderTargetFormat[0] = BACKBUFFER_FORMAT;
         desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
         desc.renderTargetCount = 1;
-        g_vrMirrorPipeline = g_device->createGraphicsPipeline(desc);
+        g_vrMirrorPipeline = CreateHostPipeline(desc);
     }
 #endif
 
@@ -2025,9 +2072,13 @@ static void ProcRenderCommand(const RenderCommands::UnlockTextureRect& args)
     auto allocation = g_uploadAllocators[g_frame].allocate(slicePitch, PLACEMENT_ALIGNMENT);
     memcpy(allocation.memory, args.texture->mappedMemory, slicePitch);
 
-    g_commandLists[g_frame]->copyTextureRegion(
-        RenderTextureCopyLocation::Subresource(args.texture->texture, 0),
-        RenderTextureCopyLocation::PlacedFootprint(allocation.buffer, args.texture->format, args.texture->width, args.texture->height, 1, pitch / RenderFormatSize(args.texture->format), allocation.offset));
+    // Single-pass stereo: into every layer, the same for each eye.
+    for (uint32_t layer = 0; layer < args.texture->layerCount; layer++)
+    {
+        g_commandLists[g_frame]->copyTextureRegion(
+            RenderTextureCopyLocation::Subresource(args.texture->texture, 0, layer),
+            RenderTextureCopyLocation::PlacedFootprint(allocation.buffer, args.texture->format, args.texture->width, args.texture->height, 1, pitch / RenderFormatSize(args.texture->format), allocation.offset));
+    }
 
     // VR: the right eye's replay uploads the same bytes again, from the upload
     // memory (kept until the frame's command list has run).
@@ -2423,7 +2474,14 @@ static RenderFramebuffer* GetTextureFramebuffer(GuestTexture* texture, uint32_t 
     auto& framebuffer = texture->framebuffers[slice];
     if (framebuffer == nullptr)
     {
-        if (RenderFormatIsDepth(texture->format))
+        if (RenderFormatIsDepth(texture->format) && texture->type != ResourceType::ArrayTexture && texture->layerCount > 1)
+        {
+            // Single-pass stereo: every layer, one per eye.
+            RenderFramebufferDesc desc;
+            desc.depthAttachment = texture->texture;
+            framebuffer = g_device->createFramebuffer(desc);
+        }
+        else if (RenderFormatIsDepth(texture->format))
         {
             RenderTextureViewDesc viewDesc;
             viewDesc.format = texture->format;
@@ -2577,7 +2635,11 @@ static void ProcRenderCommand(const RenderCommands::DrawImGui& args)
     commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 1);
 
     auto& drawData = *ImGui::GetDrawData();
-    commandList->setViewports(RenderViewport(drawData.DisplayPos.x, drawData.DisplayPos.y, drawData.DisplaySize.x, drawData.DisplaySize.y));
+    SetHostViewport(commandList.get(), RenderViewport(drawData.DisplayPos.x, drawData.DisplayPos.y, drawData.DisplaySize.x, drawData.DisplaySize.y));
+
+    // Single-pass stereo: into each layer of the back buffer (the HUD panel's
+    // texture has one).
+    uint32_t instanceCount = GetVRHostInstanceCount(target->layerCount);
 
     ImGuiPushConstants pushConstants{};
     pushConstants.displaySize = drawData.DisplaySize;
@@ -2696,11 +2758,11 @@ static void ProcRenderCommand(const RenderCommands::DrawImGui& args)
 
                 if (memcmp(&clipRect, &drawCmd.ClipRect, sizeof(clipRect)) != 0)
                 {
-                    commandList->setScissors(RenderRect(static_cast<int32_t>(drawCmd.ClipRect.x), static_cast<int32_t>(drawCmd.ClipRect.y), static_cast<int32_t>(drawCmd.ClipRect.z), static_cast<int32_t>(drawCmd.ClipRect.w)));
+                    SetHostScissor(commandList.get(), RenderRect(static_cast<int32_t>(drawCmd.ClipRect.x), static_cast<int32_t>(drawCmd.ClipRect.y), static_cast<int32_t>(drawCmd.ClipRect.z), static_cast<int32_t>(drawCmd.ClipRect.w)));
                     clipRect = drawCmd.ClipRect;
                 }
 
-                commandList->drawIndexedInstanced(drawCmd.ElemCount, 1, drawCmd.IdxOffset, drawCmd.VtxOffset, 0);
+                commandList->drawIndexedInstanced(drawCmd.ElemCount, instanceCount, drawCmd.IdxOffset, drawCmd.VtxOffset, 0);
             }
         }
     }
@@ -3392,8 +3454,8 @@ static float ComputeGammaCorrection()
 
 // VR: stretches the game's picture (or, hud, the HUD panel's texture) over the
 // output texture, gamma-corrected, and copies it into a headset image (when
-// there is one).
-static void OutputVRImage(RenderTexture* target, bool hud = false)
+// there is one). layer: the picture's layer, in single-pass stereo the eye's.
+static void OutputVRImage(RenderTexture* target, bool hud = false, uint32_t layer = 0)
 {
     auto& commandList = g_commandLists[g_frame];
     GuestSurface* source = hud ? g_vrHudSurface.get() : g_backBuffer;
@@ -3403,12 +3465,14 @@ static void OutputVRImage(RenderTexture* target, bool hud = false)
         float gamma;
         uint32_t textureDescriptorIndex;
         float inverseOutputSize[2];
+        uint32_t layer;
     } constants;
 
     constants.gamma = ComputeGammaCorrection();
     constants.textureDescriptorIndex = hud ? g_vrHudSurface->descriptorIndex : g_intermediaryBackBufferTextureDescriptorIndex;
     constants.inverseOutputSize[0] = 1.0f / float(g_vrOutputTextureWidth);
     constants.inverseOutputSize[1] = 1.0f / float(g_vrOutputTextureHeight);
+    constants.layer = layer;
 
     RenderTextureBarrier outputBarriers[] =
     {
@@ -3423,8 +3487,8 @@ static void OutputVRImage(RenderTexture* target, bool hud = false)
     commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 3);
     SetRootDescriptor(g_uploadAllocators[g_frame].allocate<false>(&constants, sizeof(constants), 0x100), 2);
     commandList->setFramebuffer(g_vrOutputFramebuffer.get());
-    commandList->setViewports(RenderViewport(0.0f, 0.0f, float(g_vrOutputTextureWidth), float(g_vrOutputTextureHeight)));
-    commandList->setScissors(RenderRect(0, 0, g_vrOutputTextureWidth, g_vrOutputTextureHeight));
+    SetHostViewport(commandList.get(), RenderViewport(0.0f, 0.0f, float(g_vrOutputTextureWidth), float(g_vrOutputTextureHeight)));
+    SetHostScissor(commandList.get(), RenderRect(0, 0, g_vrOutputTextureWidth, g_vrOutputTextureHeight));
     commandList->drawInstanced(3, 1, 0, 0);
 
     if (target != nullptr)
@@ -3468,10 +3532,10 @@ static void CompositeVRHud()
     commandList->setGraphicsPipelineLayout(g_pipelineLayout.get());
     commandList->setPipeline(g_vrHudCompositePipeline.get());
     commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
-    commandList->setViewports(RenderViewport(0.0f, 0.0f, float(width), float(height)));
-    commandList->setScissors(RenderRect(0, 0, width, height));
+    SetHostViewport(commandList.get(), RenderViewport(0.0f, 0.0f, float(width), float(height)));
+    SetHostScissor(commandList.get(), RenderRect(0, 0, width, height));
     commandList->setGraphicsPushConstants(0, &g_vrHudSurface->descriptorIndex, 0, sizeof(uint32_t));
-    commandList->drawInstanced(3, 1, 0, 0);
+    commandList->drawInstanced(3, GetVRHostInstanceCount(g_backBuffer->layerCount), 0, 0);
 
     g_dirtyStates.pipelineState = true;
     g_dirtyStates.viewport = true;
@@ -3526,8 +3590,8 @@ static void MirrorVROutput()
     commandList->setPipeline(g_vrMirrorPipeline.get());
     SetRootDescriptor(g_uploadAllocators[g_frame].allocate<false>(&mirrorConstants, sizeof(mirrorConstants), 0x100), 2);
     commandList->setFramebuffer(framebuffer.get());
-    commandList->setViewports(RenderViewport(0.0f, 0.0f, float(windowWidth), float(windowHeight)));
-    commandList->setScissors(RenderRect(0, 0, windowWidth, windowHeight));
+    SetHostViewport(commandList.get(), RenderViewport(0.0f, 0.0f, float(windowWidth), float(windowHeight)));
+    SetHostScissor(commandList.get(), RenderRect(0, 0, windowWidth, windowHeight));
     commandList->drawInstanced(3, 1, 0, 0);
     commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::PRESENT));
 }
@@ -3606,7 +3670,7 @@ static void RestoreVRFrameStart()
     RestoreSurfaceVariantClears(s.variantClears);
 
     g_dirtyStates = DirtyStates(true);
-    g_vrPatchDraw = false;
+    g_vrDraw = {};
     g_vrPatchedConstantsBound = false;
     g_vrPatchClipPlane = false;
     g_vrPatchedClipPlaneBound = false;
@@ -3639,11 +3703,13 @@ static void ReplayVRFrame()
 // VR: the end of a frame. A frame that drew the world through the headset's
 // views (the left eye, as the game's commands ran; video_vr.cpp) is drawn
 // again from its recording for the right eye and shown with head tracking.
-// Other frames (menus, movies, loading, split screen) go to the floating screen.
+// In single-pass stereo, it drew both eyes at once, each into its layer of the
+// back buffer. Other frames (menus, movies, loading, split screen) go to the
+// floating screen.
 static void ExecuteVROutput()
 {
     VRViews views;
-    bool immersive = g_vrRecording && g_vrImages.eyes[0] != nullptr && g_vrImages.eyes[1] != nullptr && VRIsStereoFrame(views);
+    bool immersive = (g_vrRecording || g_vrSinglePass) && g_vrImages.eyes[0] != nullptr && g_vrImages.eyes[1] != nullptr && VRIsStereoFrame(views);
 
     g_vrRecording = false;
 
@@ -3654,8 +3720,16 @@ static void ExecuteVROutput()
         OutputVRImage(g_vrImages.eyes[0]);
         MirrorVROutput();
 
-        ReplayVRFrame();
-        OutputVRImage(g_vrImages.eyes[1]);
+        if (g_vrSinglePass)
+        {
+            OutputVRImage(g_vrImages.eyes[1], false, 1);
+            VRNoteImmersiveFrame();
+        }
+        else
+        {
+            ReplayVRFrame();
+            OutputVRImage(g_vrImages.eyes[1]);
+        }
 
         // The HUD panel goes to the screen's image, which immersive frames
         // leave free, and is shown over the eyes.
@@ -3711,10 +3785,16 @@ static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
                 int32_t viewportOffsetY;
                 int32_t viewportWidth;
                 int32_t viewportHeight;
+
+                uint32_t layer;
             } constants;
 
             constants.gamma = ComputeGammaCorrection();
             constants.textureDescriptorIndex = g_intermediaryBackBufferTextureDescriptorIndex;
+
+            // Single-pass stereo's desktop test ([VR] VRDebugSinglePass): the
+            // right eye's layer, which must look the same as the left's.
+            constants.layer = g_backBuffer->layerCount - 1;
 
             constants.viewportOffsetX = (static_cast<int32_t>(g_swapChain->getWidth()) - static_cast<int32_t>(Video::s_viewportWidth)) / 2;
             constants.viewportOffsetY = (static_cast<int32_t>(g_swapChain->getHeight()) - static_cast<int32_t>(Video::s_viewportHeight)) / 2;
@@ -3743,8 +3823,8 @@ static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
             commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
             SetRootDescriptor(g_uploadAllocators[g_frame].allocate<false>(&constants, sizeof(constants), 0x100), 2);
             commandList->setFramebuffer(framebuffer.get());
-            commandList->setViewports(RenderViewport(0.0f, 0.0f, g_swapChain->getWidth(), g_swapChain->getHeight()));
-            commandList->setScissors(RenderRect(0, 0, g_swapChain->getWidth(), g_swapChain->getHeight()));
+            SetHostViewport(commandList.get(), RenderViewport(0.0f, 0.0f, g_swapChain->getWidth(), g_swapChain->getHeight()));
+            SetHostScissor(commandList.get(), RenderRect(0, 0, g_swapChain->getWidth(), g_swapChain->getHeight()));
             commandList->drawInstanced(3, 1, 0, 0);
             commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::PRESENT));
         }
@@ -3806,18 +3886,21 @@ static void ProcRenderCommand(const RenderCommands::BeginCommandList& cmd)
     BeginCommandList();
 
     // VR: the frame is recorded, to be drawn again for the right eye (and
-    // flat, for [VR] VRDebugReplay's desktop test).
+    // flat, for [VR] VRDebugReplay's desktop test); in single-pass stereo it
+    // draws both eyes at once instead.
     bool stereo = VR::IsActive() && g_vrOutputTexture != nullptr && g_backBuffer->texture == g_intermediaryBackBufferTexture.get();
-    g_vrRecording = stereo || (Config::VRDebugReplay && !VR::IsActive() && g_backBuffer->texture == g_intermediaryBackBufferTexture.get());
+    g_vrRecording = !g_vrSinglePass &&
+        (stereo || (Config::VRDebugReplay && !VR::IsActive() && g_backBuffer->texture == g_intermediaryBackBufferTexture.get()));
     g_vrRecordedCommands.clear();
 
     if (g_vrRecording)
         SnapshotVRFrameStart();
 
-    // The HUD may be drawn apart for the panel when the frame is replayed,
-    // which then leaves it out.
+    // The HUD may be drawn apart for the panel when the frame is drawn per
+    // eye, which then leaves it out.
     g_vrHudUsed = false;
-    VRBeginRenderFrame(stereo, g_vrRecording && g_vrHudSurface != nullptr);
+    g_vrConstantBlockPerEye = false;
+    VRBeginRenderFrame(stereo, (g_vrRecording || g_vrSinglePass) && g_vrHudSurface != nullptr, g_vrSinglePass);
 }
 
 static GuestSurface* GetBackBuffer()
@@ -3932,7 +4015,7 @@ static void FlushViewport()
         if (viewport.minDepth > viewport.maxDepth)
             std::swap(viewport.minDepth, viewport.maxDepth);
 
-        commandList->setViewports(viewport);
+        SetHostViewport(commandList.get(), viewport);
 
         g_dirtyStates.viewport = false;
     }
@@ -3945,7 +4028,7 @@ static void FlushViewport()
             g_viewport.x + g_viewport.width,
             g_viewport.y + g_viewport.height);
 
-        commandList->setScissors(scissorRect);
+        SetHostScissor(commandList.get(), scissorRect);
 
         g_dirtyStates.scissorRect = false;
     }
@@ -4060,6 +4143,11 @@ static bool UseShaderResolve(GuestSurface* surface)
             surface->format != texture->format ||
             (RenderFormatIsDepth(surface->format) && (!g_capabilities.resolveModes || !g_hardwareDepthResolve)))
             return true;
+
+        // Single-pass stereo: a resolve fills the layers both have; a texture
+        // with more layers than the surface gets its one in each.
+        if (texture->type != ResourceType::ArrayTexture && texture->layerCount > GetVRSurfaceLayerCount(surface))
+            return true;
     }
 
     return false;
@@ -4148,7 +4236,7 @@ static void ExecutePendingStretchRectCommands(GuestSurface* renderTarget, GuestS
                                 desc.renderTargetFormat[0] = texture->format;
                                 desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
                                 desc.renderTargetCount = 1;
-                                resolveMsaaColorPipeline = g_device->createGraphicsPipeline(desc);
+                                resolveMsaaColorPipeline = CreateHostPipeline(desc);
                             }
 
                             pipeline = resolveMsaaColorPipeline.get();
@@ -4172,7 +4260,7 @@ static void ExecutePendingStretchRectCommands(GuestSurface* renderTarget, GuestS
                                 desc.renderTargetFormat[0] = texture->format;
                                 desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
                                 desc.renderTargetCount = 1;
-                                copyColorPipeline = g_device->createGraphicsPipeline(desc);
+                                copyColorPipeline = CreateHostPipeline(desc);
                             }
 
                             pipeline = copyColorPipeline.get();
@@ -4188,10 +4276,14 @@ static void ExecutePendingStretchRectCommands(GuestSurface* renderTarget, GuestS
                     }
 
                     commandList->setPipeline(pipeline);
-                    commandList->setViewports(RenderViewport(0.0f, 0.0f, static_cast<float>(texture->width), static_cast<float>(texture->height), 0.0f, 1.0f));
-                    commandList->setScissors(RenderRect(0, 0, texture->width, texture->height));
+                    SetHostViewport(commandList.get(), RenderViewport(0.0f, 0.0f, static_cast<float>(texture->width), static_cast<float>(texture->height), 0.0f, 1.0f));
+                    SetHostScissor(commandList.get(), RenderRect(0, 0, texture->width, texture->height));
                     commandList->setGraphicsPushConstants(0, &surface->descriptorIndex, 0, sizeof(uint32_t));
-                    commandList->drawInstanced(3, 1, 0, 0);
+
+                    // Single-pass stereo: into each layer of the texture (an
+                    // array texture's slice has one), from the surface's same
+                    // layer or its last.
+                    commandList->drawInstanced(3, GetVRHostInstanceCount(texture->type == ResourceType::ArrayTexture ? 1 : texture->layerCount), 0, 0);
 
                     g_dirtyStates.renderTargetAndDepthStencil = true;
                     g_dirtyStates.viewport = true;
@@ -4652,8 +4744,7 @@ static void ProcRenderCommand(const RenderCommands::AddPipeline& args)
 // returns how it is drawn. up: a DrawPrimitiveUP's vertices.
 static VRDrawRoute PrepareVRDraw(const RenderCommands::DrawPrimitiveUP* up = nullptr)
 {
-    g_vrPatchDraw = false;
-    g_vrTransformVertices = false;
+    g_vrDraw = {};
     VRDrawRoute route = VRDrawRoute::Draw;
 
     if (VRIsAnalysingDraws())
@@ -4675,19 +4766,17 @@ static VRDrawRoute PrepareVRDraw(const RenderCommands::DrawPrimitiveUP* up = nul
             state.vertexCount = up->primitiveCount;
         }
 
-        VRDrawDecision decision = VROnDraw(state);
-        g_vrPatchDraw = decision.patch;
-        g_vrTransformVertices = decision.transformVertices && up != nullptr;
-        memcpy(g_vrVertexTransform, decision.vertexTransform, sizeof(g_vrVertexTransform));
+        g_vrDraw = VROnDraw(state);
 
         // The HUD panel's routes need its texture; draws skipped in VR are skipped anyway.
-        if (g_vrHudSurface != nullptr || decision.route == VRDrawRoute::Skip)
-            route = decision.route;
+        if (g_vrHudSurface != nullptr || g_vrDraw.route == VRDrawRoute::Skip)
+            route = g_vrDraw.route;
     }
 
-    g_vrPatchClipPlane = g_vrPatchDraw && g_sharedConstants.clipPlaneEnabled;
+    bool patch = g_vrDraw.eyes[0].patch || g_vrDraw.eyes[1].patch;
+    g_vrPatchClipPlane = patch && g_sharedConstants.clipPlaneEnabled;
 
-    if (g_vrPatchDraw || g_vrPatchedConstantsBound)
+    if (patch || g_vrPatchedConstantsBound)
         g_dirtyStates.vertexShaderConstants = true;
 
     if (g_vrPatchClipPlane || g_vrPatchedClipPlaneBound)
@@ -4696,14 +4785,13 @@ static VRDrawRoute PrepareVRDraw(const RenderCommands::DrawPrimitiveUP* up = nul
     return route;
 }
 
-// VR: the eye's transform of a DrawPrimitiveUP's vertices, on their upload copy
-// (host byte order): the first two floats of each.
-static void TransformVRVertices(uint8_t* vertices, uint32_t count, uint32_t stride)
+// VR: an eye's transform of a DrawPrimitiveUP's vertices
+// (VRDrawDecision::Eye::vertexTransform), on their upload copy (host byte
+// order): the first two floats of each.
+static void TransformVRVertices(uint8_t* vertices, uint32_t count, uint32_t stride, const float* m)
 {
-    if (!g_vrTransformVertices || vertices == nullptr || stride < 8)
+    if (vertices == nullptr || stride < 8)
         return;
-
-    const float* m = g_vrVertexTransform;
 
     for (uint32_t i = 0; i < count; i++)
     {
@@ -4832,29 +4920,119 @@ static void EndVRHudDraw()
 
 static void FlushRenderStateForRenderThread();
 
+#ifdef MARATHON_RECOMP_OPENXR
+static_assert(CONDITIONAL_SURVEY_MAX == VR_STEREO_SURVEY_STRIDE);
+
+static void SetVREyeMode(uint32_t eyeMode)
+{
+    SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.vrEyeMode, eyeMode);
+}
+
+// Single-pass stereo: how the draw reaches the eyes with the targets bound.
+// Both eyes need a layer each in every target; a render target and a depth
+// surface of different layers are drawn for the left eye only.
+static VRStereoDraw GetVRStereoDraw()
+{
+    auto renderTarget = g_pipelineState.colorWriteEnable ? g_renderTarget : nullptr;
+    auto depthStencil = g_pipelineState.zEnable || g_pipelineState.stencilEnable ? g_depthStencil : nullptr;
+    uint32_t colorLayers = renderTarget != nullptr ? GetVRSurfaceLayerCount(renderTarget) : 2;
+    uint32_t depthLayers = depthStencil != nullptr ? GetVRSurfaceLayerCount(depthStencil) : 2;
+    bool mismatch = renderTarget != nullptr && depthStencil != nullptr && colorLayers != depthLayers;
+
+    VRStereoDraw draw = VRStereoDraw::LeftEye;
+
+    if (!mismatch && std::min(colorLayers, depthLayers) >= 2)
+        draw = g_vrDraw.eachEye ? VRStereoDraw::EachEye : VRStereoDraw::BothEyes;
+
+    VRNoteStereoDraw(draw, mismatch);
+    return draw;
+}
+#endif
+
+// Flushes the render state and draws for the eyes the draw reaches: the pass's
+// eye, or in single-pass stereo both (GetVRStereoDraw), each with its eye mode.
+// draw(instanceCount) makes the draw; prepareEye(eye) sets a DrawPrimitiveUP's
+// vertices up for the eye.
+template<typename Draw, typename PrepareEye>
+static void DrawForVREyes(const Draw& draw, const PrepareEye& prepareEye)
+{
+#ifdef MARATHON_RECOMP_OPENXR
+    if (g_vrSinglePass)
+    {
+        VRStereoDraw stereoDraw = GetVRStereoDraw();
+
+        // Patched for an eye: a block of vertex constants per eye.
+        g_vrConstantBlockPerEye = stereoDraw != VRStereoDraw::LeftEye && (g_vrDraw.eyes[0].patch || g_vrDraw.eyes[1].patch);
+        uint32_t shared = g_vrConstantBlockPerEye ? 0 : VR_STEREO_SHARED_VERTEX_CONSTANTS;
+
+        switch (stereoDraw)
+        {
+        case VRStereoDraw::BothEyes:
+            SetVREyeMode(VR_STEREO_EYE_MODE_PARITY | VR_STEREO_LAYERED | shared);
+            prepareEye(0);
+            FlushRenderStateForRenderThread();
+            draw(2);
+            break;
+
+        case VRStereoDraw::EachEye:
+            for (uint32_t eye = 0; eye < 2; eye++)
+            {
+                if (g_vrDraw.eyes[eye].skip)
+                    continue;
+
+                SetVREyeMode(eye | VR_STEREO_LAYERED | shared);
+                prepareEye(eye);
+                FlushRenderStateForRenderThread();
+                draw(1);
+            }
+            break;
+
+        default:
+            if (g_vrDraw.eyes[0].skip)
+                break;
+
+            SetVREyeMode(0);
+            prepareEye(0);
+            FlushRenderStateForRenderThread();
+            draw(1);
+            break;
+        }
+
+        return;
+    }
+#endif
+
+    prepareEye(0);
+    FlushRenderStateForRenderThread();
+    draw(1);
+}
+
+// Draws without vertices of their own to prepare per eye.
+static void KeepVRVertices(uint32_t eye)
+{
+}
+
 // Flushes the render state and draws, along the draw's VR route.
-template<typename Draw>
-static void DrawWithVRRoute(VRDrawRoute route, const Draw& draw)
+template<typename Draw, typename PrepareEye>
+static void DrawWithVRRoute(VRDrawRoute route, const Draw& draw, const PrepareEye& prepareEye)
 {
     if (route == VRDrawRoute::Skip)
         return;
 
+    // Into the HUD panel's texture, which has one layer.
     if (route == VRDrawRoute::Hud)
     {
         BeginVRHudDraw(false);
-        FlushRenderStateForRenderThread();
-        draw();
+        DrawForVREyes(draw, prepareEye);
         EndVRHudDraw();
         return;
     }
 
-    FlushRenderStateForRenderThread();
-    draw();
+    DrawForVREyes(draw, prepareEye);
 
     if (route == VRDrawRoute::DrawAndHud && BeginVRHudDraw(true))
     {
-        FlushRenderStateForRenderThread();
-        draw();
+        DrawForVREyes(draw, prepareEye);
         EndVRHudDraw();
     }
 }
@@ -4954,19 +5132,27 @@ static void FlushRenderStateForRenderThread()
     {
         const uint32_t* constants = g_vertexShaderConstants;
 
-        // VR: this draw's camera patch, on a copy (video_vr.cpp).
-        uint32_t patchedConstants[std::size(g_vertexShaderConstants)];
+        // VR: this draw's camera patch, on a copy (video_vr.cpp); in
+        // single-pass stereo, a block per eye, each with its eye's patch.
+        static uint32_t patchedConstants[2][std::size(g_vertexShaderConstants)];
+        uint32_t blockCount = g_vrConstantBlockPerEye ? 2 : 1;
 
-        if (g_vrPatchDraw)
+        if (g_vrConstantBlockPerEye || g_vrDraw.eyes[0].patch)
         {
-            memcpy(patchedConstants, g_vertexShaderConstants, sizeof(patchedConstants));
-            VRPatchVertexConstants(patchedConstants);
-            constants = patchedConstants;
+            for (uint32_t eye = 0; eye < blockCount; eye++)
+            {
+                memcpy(patchedConstants[eye], g_vertexShaderConstants, sizeof(g_vertexShaderConstants));
+
+                if (g_vrDraw.eyes[eye].patch)
+                    VRPatchVertexConstants(patchedConstants[eye], eye);
+            }
+
+            constants = patchedConstants[0];
         }
 
-        g_vrPatchedConstantsBound = g_vrPatchDraw;
+        g_vrPatchedConstantsBound = constants != g_vertexShaderConstants;
 
-        auto vertexShaderConstants = g_uploadAllocators[g_frame].allocate<true>(constants, sizeof(g_vertexShaderConstants), 0x100);
+        auto vertexShaderConstants = g_uploadAllocators[g_frame].allocate<true>(constants, sizeof(g_vertexShaderConstants) * blockCount, 0x100);
         SetRootDescriptor(vertexShaderConstants, 0);
     }
 
@@ -4986,16 +5172,27 @@ static void FlushRenderStateForRenderThread()
         if (g_vrPatchClipPlane || g_vrSinglePass)
         {
             patchedShared = g_sharedConstants;
-
-            if (g_vrPatchClipPlane)
-                VRPatchClipPlane(patchedShared.clipPlane);
+            bool perEye = false;
 
         #ifdef MARATHON_RECOMP_OPENXR
-            // Single-pass stereo's shaders read each eye's clip plane: both are
-            // the one this draw has (each eye being drawn by its own pass).
-            for (auto& plane : patchedShared.vrClipPlanes)
-                memcpy(plane, patchedShared.clipPlane, sizeof(plane));
+            // Single-pass stereo's shaders read each eye's clip plane, through
+            // the eye's patch.
+            perEye = g_vrSinglePass;
+
+            if (perEye)
+            {
+                for (uint32_t eye = 0; eye < 2; eye++)
+                {
+                    memcpy(patchedShared.vrClipPlanes[eye], patchedShared.clipPlane, sizeof(patchedShared.vrClipPlanes[eye]));
+
+                    if (g_vrPatchClipPlane && g_vrDraw.eyes[eye].patch)
+                        VRPatchClipPlane(patchedShared.vrClipPlanes[eye], eye);
+                }
+            }
         #endif
+
+            if (!perEye && g_vrPatchClipPlane && g_vrDraw.eyes[0].patch)
+                VRPatchClipPlane(patchedShared.clipPlane, 0);
 
             shared = &patchedShared;
         }
@@ -5030,20 +5227,20 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitive& args)
 {
     SetPrimitiveType(args.primitiveType);
 
-    DrawWithVRRoute(PrepareVRDraw(), [&]()
+    DrawWithVRRoute(PrepareVRDraw(), [&](uint32_t instanceCount)
         {
-            g_commandLists[g_frame]->drawInstanced(args.primitiveCount, 1, args.startVertex, 0);
-        });
+            g_commandLists[g_frame]->drawInstanced(args.primitiveCount, instanceCount, args.startVertex, 0);
+        }, KeepVRVertices);
 }
 
 static void ProcRenderCommand(const RenderCommands::DrawIndexedPrimitive& args)
 {
     SetPrimitiveType(args.primitiveType);
 
-    DrawWithVRRoute(PrepareVRDraw(), [&]()
+    DrawWithVRRoute(PrepareVRDraw(), [&](uint32_t instanceCount)
         {
-            g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, 1, args.startIndex, args.baseVertexIndex, 0);
-        });
+            g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, instanceCount, args.startIndex, args.baseVertexIndex, 0);
+        }, KeepVRVertices);
 }
 
 static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
@@ -5067,15 +5264,31 @@ static void ProcRenderCommand(const RenderCommands::DrawPrimitiveUP& args)
         indexCount = g_triangleFanIndexData.prepare(args.primitiveCount);
 
     VRDrawRoute route = PrepareVRDraw(&args);
-    TransformVRVertices(allocation.memory, args.primitiveCount, args.vertexStreamZeroStride);
 
-    DrawWithVRRoute(route, [&]()
+    // VR: each eye drawn gets the vertices, or their copy transformed for it.
+    auto prepareEye = [&](uint32_t eye)
+        {
+            const auto& drawEye = g_vrDraw.eyes[eye];
+            RenderBufferReference buffer = allocation.buffer->at(allocation.offset);
+
+            if (drawEye.transformVertices)
+            {
+                auto transformed = g_uploadAllocators[g_frame].allocate<true>(reinterpret_cast<const uint32_t*>(args.vertexStreamZeroData), args.vertexStreamZeroSize, 0x4);
+                TransformVRVertices(transformed.memory, args.primitiveCount, args.vertexStreamZeroStride, drawEye.vertexTransform);
+                buffer = transformed.buffer->at(transformed.offset);
+            }
+
+            vertexBufferView.buffer = buffer;
+            g_dirtyStates.vertexStreamFirst = 0;
+        };
+
+    DrawWithVRRoute(route, [&](uint32_t instanceCount)
         {
             if (indexCount != 0)
-                g_commandLists[g_frame]->drawIndexedInstanced(indexCount, 1, 0, 0, 0);
+                g_commandLists[g_frame]->drawIndexedInstanced(indexCount, instanceCount, 0, 0, 0);
             else
-                g_commandLists[g_frame]->drawInstanced(args.primitiveCount, 1, 0, 0);
-        });
+                g_commandLists[g_frame]->drawInstanced(args.primitiveCount, instanceCount, 0, 0);
+        }, prepareEye);
 }
 
 static void ProcRenderCommand(const RenderCommands::SetVertexDeclaration& args)
@@ -5147,6 +5360,10 @@ static void ProcRenderCommand(const RenderCommands::SetConditionalSurvey& args)
         auto& commandList = g_commandLists[g_frame];
         commandList->barriers(RenderBarrierStage::COPY, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::WRITE));
         commandList->copyBufferRegion(g_conditionalSurveyBuffer->at(args.index * sizeof(uint32_t)), uploadBuffer->at(0), sizeof(uint32_t));
+
+        // Single-pass stereo: the right eye's slot too.
+        if (g_vrSinglePass)
+            commandList->copyBufferRegion(g_conditionalSurveyBuffer->at((args.index + CONDITIONAL_SURVEY_MAX) * sizeof(uint32_t)), uploadBuffer->at(0), sizeof(uint32_t));
         commandList->barriers(RenderBarrierStage::GRAPHICS, RenderBufferBarrier(g_conditionalSurveyBuffer.get(), RenderBufferAccess::READ | RenderBufferAccess::WRITE));
 
         g_tempBuffers[g_frame].emplace_back(std::move(uploadBuffer));

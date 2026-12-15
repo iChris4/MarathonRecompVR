@@ -36,7 +36,7 @@ void PurgeSurfaceVariantFramebuffers()
         variant->framebuffers.clear();
 }
 
-RenderTextureDesc MakeSurfaceTextureDesc(uint32_t width, uint32_t height, RenderFormat format, RenderSampleCounts sampleCount)
+RenderTextureDesc MakeSurfaceTextureDesc(uint32_t width, uint32_t height, RenderFormat format, RenderSampleCounts sampleCount, uint32_t layerCount)
 {
     RenderTextureDesc desc;
     desc.dimension = RenderTextureDimension::TEXTURE_2D;
@@ -44,15 +44,17 @@ RenderTextureDesc MakeSurfaceTextureDesc(uint32_t width, uint32_t height, Render
     desc.height = height;
     desc.depth = 1;
     desc.mipLevels = 1;
-    desc.arraySize = 1;
+    desc.arraySize = layerCount;
     desc.multisampling.sampleCount = sampleCount;
     desc.format = format;
     desc.flags = RenderFormatIsDepth(format) ? RenderTextureFlag::DEPTH_TARGET : RenderTextureFlag::RENDER_TARGET;
     return desc;
 }
 
+// VR single-pass stereo: surfaces of different layer counts get variants of
+// their own.
 SurfaceVariant* AcquireSurfaceVariant(uint32_t base, uint32_t width, uint32_t height,
-    uint32_t guestFormat, RenderSampleCounts sampleCount, bool& created)
+    uint32_t guestFormat, RenderSampleCounts sampleCount, uint32_t layerCount, bool& created)
 {
     std::lock_guard lock(g_surfaceVariantMutex);
 
@@ -62,7 +64,8 @@ SurfaceVariant* AcquireSurfaceVariant(uint32_t base, uint32_t width, uint32_t he
             variant->width == width &&
             variant->height == height &&
             variant->guestFormat == guestFormat &&
-            variant->sampleCount == sampleCount)
+            variant->sampleCount == sampleCount &&
+            variant->layerCount == layerCount)
         {
             variant->refCount++;
             created = false;
@@ -90,9 +93,10 @@ SurfaceVariant* AcquireSurfaceVariant(uint32_t base, uint32_t width, uint32_t he
     variant->guestFormat = guestFormat;
     variant->sampleCount = sampleCount;
     variant->format = ConvertFormat(guestFormat);
+    variant->layerCount = layerCount;
     variant->refCount = 1;
 
-    const auto desc = MakeSurfaceTextureDesc(width, height, variant->format, sampleCount);
+    const auto desc = MakeSurfaceTextureDesc(width, height, variant->format, sampleCount, layerCount);
     variant->textureHolder = Video::GetRenderDevice()->createTexture(desc);
 
     RenderTextureViewDesc viewDesc;

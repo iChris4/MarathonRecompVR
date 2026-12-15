@@ -230,6 +230,7 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   | `VRLockRoll` | Level horizon: the eyes look out of the game camera without its roll. Default on |
   | `VRLockPitch` | The eyes look out of the game camera without its pitch (and roll); the player looks up and down with the head. Default off |
   | `VRCutsceneScreen` | Cutscenes go on the floating screen, as the game frames them, instead of around the player. Default on; movies always do |
+  | `VRSinglePass` | Single-pass stereo, after a restart: both eyes are drawn at once, each into its layer of the targets, instead of the right eye by replay. Default off; uses more video memory |
 
 - Hidden keys, which `config.toml` only keeps if they are added by hand:
 
@@ -238,7 +239,7 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   | `VRDiagnostics` | Logs the camera markers and passes every 5 s. Writes `vr_shader_constants.txt` (every shader's constant table) to the user folder, and the whole log to `vr_log.txt` there (`os::logger::OpenFile`, flushed per line), to read after a headset session |
   | `VRDebugEyeOffset` | Desktop stereo test, flat only: the world's main cameras swing sideways by this many game units, with a 4 s period, through the per-eye patch |
   | `VRDebugReplay` | Desktop replay test, flat only: each frame is drawn a second time over itself from its recording, as for the right eye. In frames with a world, the HUD is drawn apart as for the HUD panel and laid back over the picture (`CompositeVRHud`). The picture should look unchanged |
-  | `VRDebugSinglePass` | Single-pass stereo test, after a restart: every shader from its stereo variant and every 2D view an array view, drawing eye 0 into layer 0. Flat, or in the headset with replay. The picture should look unchanged |
+  | `VRDebugSinglePass` | Single-pass stereo's desktop test, flat only, after a restart: both eyes are drawn into their layers, and the window shows the right eye's. With `VRDebugEyeOffset`, only the right eye swings. The picture should look unchanged |
 
 - Without a runtime or headset, the game falls back to flat and logs why.
 
@@ -511,7 +512,7 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
   | `VR_STEREO_LAYERED` = 4 | the target has a layer per eye |
   | `VR_STEREO_SHARED_VERTEX_CONSTANTS` = 16 | both eyes read the first vertex block |
 
-- **Clip planes:** one per eye, at c21–c22 (`SharedConstants::vrClipPlanes`). For now the host writes `clipPlane` into both, patched or not.
+- **Clip planes:** one per eye, at c21–c22 (`SharedConstants::vrClipPlanes`): `clipPlane`, through the eye's patch when the draw is patched (see Phase 3).
 - **Host shaders:**
   - `gpu/shader/hlsl/vr_stereo.hlsli` holds the macros: array textures, the layer outputs, the eye inputs, and a source layer clamped to the texture's.
   - Each host shader except `enhanced_burnout_blur_*` gets a `.stereo` variant (`compile_*_shader_stereo`, compiled with `-DVR_STEREO`). `CREATE_SHADER_STEREO` picks it when `g_vrSinglePass` is set.
@@ -519,7 +520,7 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
 - **Loading:**
   - `g_vrSinglePass` is decided in `CreateHostDevice`, before `LoadEmbeddedResources`, which then decompresses the stereo cache. `GetOrLinkShader` reads the stereo offsets.
   - It needs `vertexShaderLayerAndViewport` and a stereo cache.
-  - For now only `VRDebugSinglePass` sets it, and logs `[VR] Single-pass stereo on (the left eye, for [VR] VRDebugSinglePass).`
+  - `VRSinglePass` sets it in the headset and `VRDebugSinglePass` flat (see Phase 3).
 - **Views:** while single-pass is on, every 2D shader view is an array view (`GetShaderViewDimension`, `video.h`). That covers:
   - game textures and surfaces, and surface variants;
   - DDS and stb textures, and the ImGui font;
@@ -532,6 +533,41 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
   - it builds with the option on and off;
   - the flat title screen is unchanged on D3D12 and on Vulkan, with and without `VRDebugSinglePass`, at 60 fps;
   - in the headset, with `VRDebugSinglePass` over replay, the stages look unchanged on D3D12 and on Vulkan, drawn per eye at 60 fps.
+
+**Phase 3** (the layered renderer and the option) is built and checked flat. The headset test is next.
+
+- **Activation:** `CreateHostDevice` turns single-pass on with `VRSinglePass` in the headset, or `VRDebugSinglePass` flat, when the GPU can choose the layer and the build has stereo shaders. It logs `[VR] Single-pass stereo on: both eyes are drawn at once.`, or why it stays off (replay then draws the right eye).
+- **Layers:** `GuestBaseTexture::layerCount`, from `GetVRLayerCount`:
+  - surfaces (`CreateSurface`; surface variants are also keyed by it);
+  - textures made to be drawn or copied into (`CreateTexture`, after `VRTagResource`).
+
+  The intermediary back buffer has 2 layers; the HUD texture and the eye output 1.
+- **Viewports:** every pipeline has two (`GetVRViewportCount`): the game's (`pipeline.cpp`) and the host's (`CreateHostPipeline`). `SetHostViewport` and `SetHostScissor` set two identical rects.
+- **Draws** (`DrawForVREyes`, `GetVRStereoDraw`, `video.cpp`):
+
+  | Kind | When | How |
+  |---|---|---|
+  | `BothEyes` | most draws | 2 instances, eye mode `PARITY \| LAYERED` |
+  | `EachEye` | the eyes differ in their vertices or in whether they draw (`VRDrawDecision::eachEye`) | once per eye drawn, the eye forced; a `DrawPrimitiveUP` gets each eye's vertices on a copy (`TransformVRVertices`) |
+  | `LeftEye` | a target of 1 layer (the HUD texture, `csm`, `radermap`…), or a render target and depth of different layers | eye 0 into layer 0 |
+
+- **Per-eye patch:** `VROnDraw` decides for each eye a draw reaches (`VRDrawDecision::eyes`), each patch in its own cache slot (`g_vrPatches`, `UpdateVRPatch`). In the replay, `eyes[0]` is the pass's eye.
+  - A patched draw uploads two blocks of vertex constants, each through its eye's patch; an unpatched one uploads one block, with `SHARED_VERTEX_CONSTANTS`.
+  - Each eye's clip plane goes to c21–c22, through its patch.
+  - The lens flare's elements, and its glow while the sun is outside an eye's view, are skipped per eye. Each eye's visibility test writes its own survey slot: the buffer is doubled, and `SetConditionalSurvey` clears both slots.
+- **Copies:**
+  - shader copies and resolves draw an instance per layer of the destination, reading the source's same layer or its last;
+  - a texture with more layers than its surface is copied by shader; hardware resolves cover the layers both have;
+  - a surface of 2 layers is not redirected into an array's slice (`CanRenderToSlice`);
+  - `UnlockTextureRect` writes every layer.
+- **Host draws:** ImGui into the back buffer and `CompositeVRHud` draw an instance per layer. ImGui on the HUD panel and the outputs draw one.
+- **Output:** nothing is recorded. An immersive frame outputs layer 0 to the left eye and the mirror, then layer 1 to the right eye (`xr_output_ps`'s `g_Layer`). Flat frames show layer 0. The desktop gamma pass shows the last layer (`gamma_correction_ps`'s `g_Layer`), so `VRDebugSinglePass` shows the right eye's.
+- **Logs (`VRDiagnostics`):** every 5 s, the draws for both eyes at once, once per eye, and for the left eye only, and those into a render target and depth of different layers.
+- **Checks so far:**
+  - it builds with the option on and off, and the flat title screen is unchanged on D3D12 and on Vulkan;
+  - with `VRDebugSinglePass`, the flat title screen looks unchanged on D3D12 and on Vulkan, in the right eye's layer, at 60 fps. All its 2,700 draws per 5 s are made for both eyes at once, none into layers that differ;
+  - `VRDebugReplay` looks unchanged, alone and with `VRDebugSinglePass` (the HUD drawn apart and laid back over both layers);
+  - the eye offset test needs a stage: the title screen's background is a movie.
 
 ### Workflow
 Each phase ends with these steps:

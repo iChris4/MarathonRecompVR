@@ -81,12 +81,24 @@ GuestTexture* CreateTexture(uint32_t width, uint32_t height, uint32_t depth, uin
     const auto texture = g_userHeap.AllocPhysical<GuestTexture>();
 
     texture->type = resourceType;
+    texture->width = width;
+    texture->height = height;
+
+    if (desc.flags != RenderTextureFlag::NONE)
+        VRTagResource(texture, g_surfaceCreationName);
+
+    // VR single-pass stereo: a texture drawn or copied into gets a layer per eye
+    // (GetVRLayerCount), the shaders reading their eye's.
+    if (g_vrSinglePass && resourceType == ResourceType::Texture)
+    {
+        texture->layerCount = GetVRLayerCount(texture);
+        desc.arraySize = texture->layerCount;
+    }
+
     texture->textureHolder = Video::GetRenderDevice()->createTexture(desc);
     texture->texture = texture->textureHolder.get();
     texture->textureView = texture->texture->createTextureView(viewDesc);
 
-    texture->width = width;
-    texture->height = height;
     texture->depth = depth;
     texture->format = desc.format;
     texture->mipLevels = viewDesc.mipLevels;
@@ -101,8 +113,6 @@ GuestTexture* CreateTexture(uint32_t width, uint32_t height, uint32_t depth, uin
 
     if (desc.flags != RenderTextureFlag::NONE)
     {
-        VRTagResource(texture, g_surfaceCreationName);
-
         DiscardTexture(texture, desc.flags == RenderTextureFlag::RENDER_TARGET ?
             RenderTextureLayout::COLOR_WRITE : RenderTextureLayout::DEPTH_WRITE);
     }
@@ -128,19 +138,23 @@ GuestSurface* CreateSurface(uint32_t width, uint32_t height, uint32_t format, ui
 
     VRTagResource(surface, g_surfaceCreationName);
 
+    // VR single-pass stereo: a layer per eye, but for the surfaces drawn once
+    // for both (GetVRLayerCount).
+    surface->layerCount = g_vrSinglePass ? GetVRLayerCount(surface) : 1;
+
     bool created = false;
 
     if (params != nullptr)
     {
         // The view shares the variant's host resources without owning them.
-        surface->variant = AcquireSurfaceVariant(params->base, width, height, format, sampleCount, created);
+        surface->variant = AcquireSurfaceVariant(params->base, width, height, format, sampleCount, surface->layerCount, created);
         surface->texture = surface->variant->textureHolder.get();
         surface->descriptorIndex = surface->variant->descriptorIndex;
     }
     else
     {
         // No EDRAM placement information: the surface owns its host texture.
-        const auto desc = MakeSurfaceTextureDesc(width, height, renderFormat, sampleCount);
+        const auto desc = MakeSurfaceTextureDesc(width, height, renderFormat, sampleCount, surface->layerCount);
         surface->textureHolder = Video::GetRenderDevice()->createTexture(desc);
         surface->texture = surface->textureHolder.get();
 

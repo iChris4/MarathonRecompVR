@@ -9,6 +9,8 @@
 #define g_ViewportOffset vk::RawBufferLoad<int2>(g_PushConstants.SharedConstants + 8)
 #define g_ViewportSize vk::RawBufferLoad<int2>(g_PushConstants.SharedConstants + 16)
 
+#define g_Layer vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 24)
+
 #else
 
 cbuffer SharedConstants : register(b2, space4)
@@ -17,6 +19,7 @@ cbuffer SharedConstants : register(b2, space4)
     uint g_TextureDescriptorIndex;
     int2 g_ViewportOffset;
     int2 g_ViewportSize;
+    uint g_Layer; // VR single-pass stereo's desktop test: the layer shown.
 };
 
 #endif
@@ -29,7 +32,13 @@ float4 shaderMain(in float4 position : SV_Position VR_PS_EYE_INPUTS) : SV_Target
     bool boxed = any(movedPosition < 0) || any(movedPosition >= g_ViewportSize);
     if (boxed) movedPosition = 0;
     
-    float4 color = boxed ? 0.0 : texture.Load(VR_LOAD_COORD(movedPosition, VR_SOURCE_LAYER(texture)));
+#ifdef VR_STEREO
+    uint layer = VRSourceLayer(texture, g_Layer);
+#else
+    uint layer = 0;
+#endif
+
+    float4 color = boxed ? 0.0 : texture.Load(VR_LOAD_COORD(movedPosition, layer));
     color.rgb = pow(color.rgb, g_Gamma);
     return color;
 }

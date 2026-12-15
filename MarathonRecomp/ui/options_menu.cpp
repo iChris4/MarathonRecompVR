@@ -930,6 +930,7 @@ static void DrawOptions(ImVec2 min, ImVec2 max)
             DrawOption(rowCount++, &Config::VRLockPitch, true);
             DrawOption(rowCount++, &Config::VRCullingFieldOfView, true, nullptr, 60, 110, 170);
             DrawOption(rowCount++, &Config::VRCutsceneScreen, true);
+            DrawOption(rowCount++, &Config::VRSinglePass, true);
             break;
 
         case OptionsMenuCategory::Debug:

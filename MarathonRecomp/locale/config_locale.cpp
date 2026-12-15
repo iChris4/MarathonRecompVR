@@ -993,6 +993,16 @@ CONFIG_DEFINE_LOCALE(VRCutsceneScreen)
     { ELanguage::Italian,  { "Intermezzi su schermo", "Riproduce le scene d'intermezzo sullo schermo fluttuante invece che attorno a te. I filmati vengono sempre riprodotti lì." } }
 };
 
+CONFIG_DEFINE_LOCALE(VRSinglePass)
+{
+    { ELanguage::English,  { "Single-Pass Stereo", "Draw both eyes at once instead of one after the other. Uses more video memory." } },
+    { ELanguage::Japanese, { "シングルパス立体視", "両目を順番にではなく同時に描画します　ビデオメモリの使用量が増えます" } },
+    { ELanguage::German,   { "Single-Pass-Stereo", "Zeichnet beide Augen gleichzeitig statt nacheinander. Benötigt mehr Videospeicher." } },
+    { ELanguage::French,   { "Stéréo en une passe", "Affiche les deux yeux en même temps plutôt que l'un après l'autre. Utilise plus de mémoire vidéo." } },
+    { ELanguage::Spanish,  { "Estéreo en una pasada", "Dibuja ambos ojos a la vez en lugar de uno tras otro. Usa más memoria de vídeo." } },
+    { ELanguage::Italian,  { "Stereo a passata singola", "Disegna entrambi gli occhi insieme invece che uno dopo l'altro. Usa più memoria video." } }
+};
+
 CONFIG_DEFINE_LOCALE(AlwaysUnlockedDebugSettings)
 {
     { ELanguage::English, { "Always Unlocked Debug Settings", "Always unlocks the debug settings without having to enter the title code." } }
