@@ -25,11 +25,27 @@ void LoadEmbeddedResources()
     switch (g_backend)
     {
     case Backend::VULKAN:
+#ifdef MARATHON_RECOMP_OPENXR
+        if (g_vrSinglePass)
+        {
+            g_shaderCache = std::make_unique<uint8_t[]>(g_stereoSpirvCacheDecompressedSize);
+            ZSTD_decompress(g_shaderCache.get(), g_stereoSpirvCacheDecompressedSize, g_compressedStereoSpirvCache, g_stereoSpirvCacheCompressedSize);
+            break;
+        }
+#endif
         g_shaderCache = std::make_unique<uint8_t[]>(g_spirvCacheDecompressedSize);
         ZSTD_decompress(g_shaderCache.get(), g_spirvCacheDecompressedSize, g_compressedSpirvCache, g_spirvCacheCompressedSize);
         break;
 #if defined(MARATHON_RECOMP_D3D12)
     case Backend::D3D12:
+#ifdef MARATHON_RECOMP_OPENXR
+        if (g_vrSinglePass)
+        {
+            g_shaderCache = std::make_unique<uint8_t[]>(g_stereoDxilCacheDecompressedSize);
+            ZSTD_decompress(g_shaderCache.get(), g_stereoDxilCacheDecompressedSize, g_compressedStereoDxilCache, g_stereoDxilCacheCompressedSize);
+            break;
+        }
+#endif
         g_shaderCache = std::make_unique<uint8_t[]>(g_dxilCacheDecompressedSize);
         ZSTD_decompress(g_shaderCache.get(), g_dxilCacheDecompressedSize, g_compressedDxilCache, g_dxilCacheCompressedSize);
         break;
@@ -44,17 +60,41 @@ void LoadEmbeddedResources()
     }
 }
 
+// The offsets and sizes of a shader's code in the loaded cache, which holds the
+// single-pass stereo variants while single-pass stereo is on.
+static uint32_t GetDxilOffset(const ShaderCacheEntry* entry)
+{
+    return g_vrSinglePass ? entry->stereoDxilOffset : entry->dxilOffset;
+}
+
+static uint32_t GetDxilSize(const ShaderCacheEntry* entry)
+{
+    return g_vrSinglePass ? entry->stereoDxilSize : entry->dxilSize;
+}
+
+static uint32_t GetSpirvOffset(const ShaderCacheEntry* entry)
+{
+    return g_vrSinglePass ? entry->stereoSpirvOffset : entry->spirvOffset;
+}
+
+static uint32_t GetSpirvSize(const ShaderCacheEntry* entry)
+{
+    return g_vrSinglePass ? entry->stereoSpirvSize : entry->spirvSize;
+}
+
 void CreateReplacementShaders()
 {
+    // Not with single-pass stereo, which turns the radial blur off as VR does
+    // (DisableRadialBlur): they have no stereo variant.
     g_enhancedBurnoutBlurVSShader = CREATE_SHADER(enhanced_burnout_blur_vs);
     g_enhancedBurnoutBlurPSShader = CREATE_SHADER(enhanced_burnout_blur_ps);
-    g_MoviePSShader = CREATE_SHADER(movie_ps);
+    g_MoviePSShader = CREATE_SHADER_STEREO(movie_ps);
 
-    g_downsamplePSShader = CREATE_SHADER(downsample_ps);
+    g_downsamplePSShader = CREATE_SHADER_STEREO(downsample_ps);
 
     g_conditionalSurveyPSShader = std::make_unique<GuestShader>();
     g_conditionalSurveyPSShader->type = ResourceType::PixelShader;
-    g_conditionalSurveyPSShader->shader = CREATE_SHADER(conditional_survey_ps);
+    g_conditionalSurveyPSShader->shader = CREATE_SHADER_STEREO(conditional_survey_ps);
 }
 
 RenderShader* GetReplacementShader(const GuestShader* guestShader, RenderFormat renderTargetFormat)
@@ -68,12 +108,12 @@ RenderShader* GetReplacementShader(const GuestShader* guestShader, RenderFormat 
         {
         case 0x3687D038CE7D0BEA:
         case 0xB4DA7A442DBB16CC:
-            if (Config::RadialBlur == ERadialBlur::Enhanced)
+            if (Config::RadialBlur == ERadialBlur::Enhanced && !g_vrSinglePass)
                 return g_enhancedBurnoutBlurVSShader.get();
             break;
         case 0xDA58F0110A8595D9:
         case 0x845A4EF989446C01:
-            if (Config::RadialBlur == ERadialBlur::Enhanced)
+            if (Config::RadialBlur == ERadialBlur::Enhanced && !g_vrSinglePass)
                 return g_enhancedBurnoutBlurPSShader.get();
             break;
         case 0x88EB0AA82E4257B0:
@@ -109,10 +149,11 @@ RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specConstants, 
             switch (g_backend) {
             case Backend::VULKAN:
             {
-                auto compressedSpirvData = g_shaderCache.get() + guestShader->shaderCacheEntry->spirvOffset;
+                auto compressedSpirvData = g_shaderCache.get() + GetSpirvOffset(guestShader->shaderCacheEntry);
+                uint32_t compressedSpirvSize = GetSpirvSize(guestShader->shaderCacheEntry);
 
-                std::vector<uint8_t> decoded(smolv::GetDecodedBufferSize(compressedSpirvData, guestShader->shaderCacheEntry->spirvSize));
-                bool result = smolv::Decode(compressedSpirvData, guestShader->shaderCacheEntry->spirvSize, decoded.data(), decoded.size());
+                std::vector<uint8_t> decoded(smolv::GetDecodedBufferSize(compressedSpirvData, compressedSpirvSize));
+                bool result = smolv::Decode(compressedSpirvData, compressedSpirvSize, decoded.data(), decoded.size());
                 assert(result);
 
                 guestShader->shader = Video::GetRenderDevice()->createShader(decoded.data(), decoded.size(), "shaderMain", RenderShaderFormat::SPIRV);
@@ -120,8 +161,8 @@ RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specConstants, 
             }
             case Backend::D3D12:
             {
-                guestShader->shader = Video::GetRenderDevice()->createShader(g_shaderCache.get() + guestShader->shaderCacheEntry->dxilOffset,
-                    guestShader->shaderCacheEntry->dxilSize, "shaderMain", RenderShaderFormat::DXIL);
+                guestShader->shader = Video::GetRenderDevice()->createShader(g_shaderCache.get() + GetDxilOffset(guestShader->shaderCacheEntry),
+                    GetDxilSize(guestShader->shaderCacheEntry), "shaderMain", RenderShaderFormat::DXIL);
                 break;
             }
             case Backend::METAL:
@@ -205,7 +246,7 @@ RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specConstants, 
         s_dxcLinker->RegisterLibrary(specConstantsLibName, specConstantLibraryBlob.Get());
 
         wchar_t shaderLibName[0x100];
-        swprintf_s(shaderLibName, L"Shader_%d", guestShader->shaderCacheEntry->dxilOffset);
+        swprintf_s(shaderLibName, L"Shader_%d", GetDxilOffset(guestShader->shaderCacheEntry));
 
         ComPtr<IDxcBlobEncoding> shaderLibraryBlob;
         {
@@ -222,8 +263,8 @@ RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specConstants, 
             }
 
             HRESULT hr = s_dxcUtils->CreateBlobFromPinned(
-                g_shaderCache.get() + guestShader->shaderCacheEntry->dxilOffset,
-                guestShader->shaderCacheEntry->dxilSize,
+                g_shaderCache.get() + GetDxilOffset(guestShader->shaderCacheEntry),
+                GetDxilSize(guestShader->shaderCacheEntry),
                 DXC_CP_ACP,
                 shaderLibraryBlob.GetAddressOf());
 

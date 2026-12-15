@@ -33,6 +33,25 @@ extern Backend g_backend;
 
 #endif
 
+// A host shader with a single-pass stereo variant (vr_stereo.hlsli), which
+// replaces it while single-pass stereo is on.
+#ifdef MARATHON_RECOMP_OPENXR
+
+#define CREATE_SHADER_STEREO(NAME) \
+    (g_vrSinglePass ? \
+        Video::GetRenderDevice()->createShader( \
+            (g_backend == Backend::VULKAN) ? g_##NAME##_stereo_spirv : g_##NAME##_stereo_dxil, \
+            (g_backend == Backend::VULKAN) ? sizeof(g_##NAME##_stereo_spirv) : sizeof(g_##NAME##_stereo_dxil), \
+            "shaderMain", \
+            (g_backend == Backend::VULKAN) ? RenderShaderFormat::SPIRV : RenderShaderFormat::DXIL) : \
+        CREATE_SHADER(NAME))
+
+#else
+
+#define CREATE_SHADER_STEREO(NAME) CREATE_SHADER(NAME)
+
+#endif
+
 extern uint32_t g_mainThreadId;
 extern std::unique_ptr<RenderPipelineLayout> g_pipelineLayout;
 

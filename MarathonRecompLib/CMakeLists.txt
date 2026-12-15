@@ -79,6 +79,11 @@ set(XENOS_RECOMP_INCLUDE "${XENOS_RECOMP_ROOT}/shader_common.h")
 
 target_compile_definitions(XenosRecomp PRIVATE MARATHON_RECOMP)
 
+# VR builds also compile every shader's single-pass stereo variant.
+if (MARATHON_RECOMP_OPENXR)
+    target_compile_definitions(XenosRecomp PRIVATE MARATHON_RECOMP_VR_STEREO)
+endif()
+
 add_custom_command(
     OUTPUT 
         "${XENOS_RECOMP_OUT_FILE}"

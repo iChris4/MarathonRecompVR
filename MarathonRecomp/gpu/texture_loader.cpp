@@ -224,7 +224,7 @@ static bool LoadTexture(GuestTexture& texture, const uint8_t* data, size_t dataS
 
         RenderTextureViewDesc viewDesc;
         viewDesc.format = desc.format;
-        viewDesc.dimension = ConvertTextureViewDimension(ddsDesc.type);
+        viewDesc.dimension = GetShaderViewDimension(ConvertTextureViewDimension(ddsDesc.type));
         viewDesc.mipLevels = ddsDesc.numMips;
 
         if (ddsDesc.format == ddspp::A8_UNORM)
@@ -246,7 +246,7 @@ static bool LoadTexture(GuestTexture& texture, const uint8_t* data, size_t dataS
         texture.width = ddsDesc.width;
         texture.height = ddsDesc.height;
         texture.mipLevels = viewDesc.mipLevels;
-        texture.viewDimension = viewDesc.dimension;
+        texture.viewDimension = ConvertTextureViewDimension(ddsDesc.type);
 
         struct Slice
         {
@@ -339,7 +339,18 @@ static bool LoadTexture(GuestTexture& texture, const uint8_t* data, size_t dataS
         texture.layout = RenderTextureLayout::COPY_DEST;
 
         texture.descriptorIndex = g_textureDescriptorAllocator.allocate();
-        g_textureDescriptorSet->setTexture(texture.descriptorIndex, texture.texture, RenderTextureLayout::SHADER_READ);
+
+        // Single-pass stereo's shaders read it through an array view.
+        if (g_vrSinglePass)
+        {
+            RenderTextureViewDesc viewDesc;
+            viewDesc.format = RenderFormat::R8G8B8A8_UNORM;
+            viewDesc.dimension = GetShaderViewDimension(RenderTextureViewDimension::TEXTURE_2D);
+            viewDesc.mipLevels = 1;
+            texture.textureView = texture.texture->createTextureView(viewDesc);
+        }
+
+        g_textureDescriptorSet->setTexture(texture.descriptorIndex, texture.texture, RenderTextureLayout::SHADER_READ, texture.textureView.get());
 
         uint32_t rowPitch = (width * 4 + PITCH_ALIGNMENT - 1) & ~(PITCH_ALIGNMENT - 1);
         uint32_t slicePitch = rowPitch * height;

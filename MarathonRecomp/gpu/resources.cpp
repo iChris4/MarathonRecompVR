@@ -57,9 +57,11 @@ GuestTexture* CreateTexture(uint32_t width, uint32_t height, uint32_t depth, uin
     else
         desc.flags = RenderTextureFlag::NONE;
 
+    const auto viewDimension = resourceType == ResourceType::VolumeTexture ? RenderTextureViewDimension::TEXTURE_3D : RenderTextureViewDimension::TEXTURE_2D;
+
     RenderTextureViewDesc viewDesc;
     viewDesc.format = desc.format;
-    viewDesc.dimension = resourceType == ResourceType::VolumeTexture ? RenderTextureViewDimension::TEXTURE_3D : RenderTextureViewDimension::TEXTURE_2D;
+    viewDesc.dimension = GetShaderViewDimension(viewDimension);
     viewDesc.mipLevels = levels;
 
     switch (format)
@@ -88,7 +90,7 @@ GuestTexture* CreateTexture(uint32_t width, uint32_t height, uint32_t depth, uin
     texture->depth = depth;
     texture->format = desc.format;
     texture->mipLevels = viewDesc.mipLevels;
-    texture->viewDimension = viewDesc.dimension;
+    texture->viewDimension = viewDimension;
     texture->descriptorIndex = g_textureDescriptorAllocator.allocate();
 
     g_textureDescriptorSet->setTexture(texture->descriptorIndex, texture->texture, RenderTextureLayout::SHADER_READ, texture->textureView.get());
@@ -143,7 +145,7 @@ GuestSurface* CreateSurface(uint32_t width, uint32_t height, uint32_t format, ui
         surface->texture = surface->textureHolder.get();
 
         RenderTextureViewDesc viewDesc;
-        viewDesc.dimension = RenderTextureViewDimension::TEXTURE_2D;
+        viewDesc.dimension = GetShaderViewDimension(RenderTextureViewDimension::TEXTURE_2D);
         viewDesc.format = renderFormat;
         viewDesc.mipLevels = 1;
         surface->textureView = surface->textureHolder->createTextureView(viewDesc);

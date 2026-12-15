@@ -2,7 +2,6 @@ project("MarathonRecomp")
 
 if (WIN32)
     option(MARATHON_RECOMP_D3D12 "Add D3D12 support for rendering" ON)
-    option(MARATHON_RECOMP_OPENXR "Add OpenXR (VR) support, with D3D12 or Vulkan" ON)
 endif()
 
 if (MARATHON_RECOMP_OPENXR AND NOT MARATHON_RECOMP_D3D12)
@@ -508,6 +507,10 @@ set(MSL_SHADERS_OUT_PATH ${GENERATED_SOURCE_PATH}/gpu/shader/msl)
 file(MAKE_DIRECTORY ${HLSL_SHADERS_OUT_PATH})
 file(MAKE_DIRECTORY ${MSL_SHADERS_OUT_PATH})
 
+# The headers the HLSL host shaders include, so that changing one rebuilds them.
+file(GLOB HLSL_SHADER_INCLUDES CONFIGURE_DEPENDS "${HLSL_SHADERS_IN_PATH}/*.hlsli")
+list(APPEND HLSL_SHADER_INCLUDES "${MARATHON_RECOMP_TOOLS_ROOT}/XenosRecomp/XenosRecomp/shader_common.h")
+
 function(compile_shader FILE_PATH TARGET_NAME)
     set(HLSL_FILE_PATH ${HLSL_SHADERS_IN_PATH}/${FILE_PATH}.hlsl)
     set(MSL_FILE_PATH ${MSL_SHADERS_IN_PATH}/${FILE_PATH}.metal)
@@ -533,7 +536,7 @@ function(compile_shader FILE_PATH TARGET_NAME)
         add_custom_command(
             OUTPUT ${HLSL_FILE_OUT_PATH}.dxil.h
             COMMAND ${DIRECTX_DXC_TOOL} -T ${TARGET_NAME} -HV 2021 -all-resources-bound -Wno-ignored-attributes -DMARATHON_RECOMP -E shaderMain -Fh ${HLSL_FILE_OUT_PATH}.dxil.h ${HLSL_FILE_PATH} -Vn g_${HLSL_NAME}_dxil
-            DEPENDS ${HLSL_FILE_PATH}
+            DEPENDS ${HLSL_FILE_PATH} ${HLSL_SHADER_INCLUDES}
         )
         target_sources(MarathonRecomp PRIVATE ${HLSL_FILE_OUT_PATH}.dxil.h)
         set_property(GLOBAL APPEND PROPERTY MARATHON_RECOMP_SHADER_HEADERS "gpu/shader/hlsl/${FILE_PATH}.hlsl.dxil.h")
@@ -541,7 +544,7 @@ function(compile_shader FILE_PATH TARGET_NAME)
     add_custom_command(
         OUTPUT ${HLSL_FILE_OUT_PATH}.spirv.h
         COMMAND ${DIRECTX_DXC_TOOL} -T ${TARGET_NAME} -HV 2021 -all-resources-bound -spirv -fvk-use-dx-layout ${ARGN} -DMARATHON_RECOMP -E shaderMain -Fh ${HLSL_FILE_OUT_PATH}.spirv.h ${HLSL_FILE_PATH} -Vn g_${HLSL_NAME}_spirv
-        DEPENDS ${HLSL_FILE_PATH}
+        DEPENDS ${HLSL_FILE_PATH} ${HLSL_SHADER_INCLUDES}
     )
     target_sources(MarathonRecomp PRIVATE ${HLSL_FILE_OUT_PATH}.spirv.h)
     set_property(GLOBAL APPEND PROPERTY MARATHON_RECOMP_SHADER_HEADERS "gpu/shader/hlsl/${FILE_PATH}.hlsl.spirv.h")
@@ -553,6 +556,36 @@ endfunction()
 
 function(compile_pixel_shader FILE_PATH)
     compile_shader(${FILE_PATH} ps_6_0)
+endfunction()
+
+# VR single-pass stereo: a host shader's VR_STEREO variant (vr_stereo.hlsli), for
+# D3D12 and SPIR-V, as g_<name>_stereo_dxil and g_<name>_stereo_spirv.
+function(compile_shader_stereo FILE_PATH TARGET_NAME)
+    set(HLSL_FILE_PATH ${HLSL_SHADERS_IN_PATH}/${FILE_PATH}.hlsl)
+    set(HLSL_FILE_OUT_PATH ${HLSL_SHADERS_OUT_PATH}/${FILE_PATH}.stereo.hlsl)
+    cmake_path(GET HLSL_FILE_PATH STEM HLSL_NAME)
+    add_custom_command(
+        OUTPUT ${HLSL_FILE_OUT_PATH}.dxil.h
+        COMMAND ${DIRECTX_DXC_TOOL} -T ${TARGET_NAME} -HV 2021 -all-resources-bound -Wno-ignored-attributes -DMARATHON_RECOMP -DVR_STEREO -E shaderMain -Fh ${HLSL_FILE_OUT_PATH}.dxil.h ${HLSL_FILE_PATH} -Vn g_${HLSL_NAME}_stereo_dxil
+        DEPENDS ${HLSL_FILE_PATH} ${HLSL_SHADER_INCLUDES}
+    )
+    target_sources(MarathonRecomp PRIVATE ${HLSL_FILE_OUT_PATH}.dxil.h)
+    set_property(GLOBAL APPEND PROPERTY MARATHON_RECOMP_SHADER_HEADERS "gpu/shader/hlsl/${FILE_PATH}.stereo.hlsl.dxil.h")
+    add_custom_command(
+        OUTPUT ${HLSL_FILE_OUT_PATH}.spirv.h
+        COMMAND ${DIRECTX_DXC_TOOL} -T ${TARGET_NAME} -HV 2021 -all-resources-bound -spirv -fvk-use-dx-layout ${ARGN} -DMARATHON_RECOMP -DVR_STEREO -E shaderMain -Fh ${HLSL_FILE_OUT_PATH}.spirv.h ${HLSL_FILE_PATH} -Vn g_${HLSL_NAME}_stereo_spirv
+        DEPENDS ${HLSL_FILE_PATH} ${HLSL_SHADER_INCLUDES}
+    )
+    target_sources(MarathonRecomp PRIVATE ${HLSL_FILE_OUT_PATH}.spirv.h)
+    set_property(GLOBAL APPEND PROPERTY MARATHON_RECOMP_SHADER_HEADERS "gpu/shader/hlsl/${FILE_PATH}.stereo.hlsl.spirv.h")
+endfunction()
+
+function(compile_vertex_shader_stereo FILE_PATH)
+    compile_shader_stereo(${FILE_PATH} vs_6_0 -fvk-invert-y)
+endfunction()
+
+function(compile_pixel_shader_stereo FILE_PATH)
+    compile_shader_stereo(${FILE_PATH} ps_6_0)
 endfunction()
 
 compile_pixel_shader(conditional_survey_ps)
@@ -578,6 +611,27 @@ if (MARATHON_RECOMP_OPENXR)
     compile_pixel_shader(xr_blit_ps)
     compile_pixel_shader(xr_hud_ps)
     compile_pixel_shader(xr_output_ps)
+
+    # Single-pass stereo variants of the host shaders that read 2D textures or
+    # pair with the game's shaders. The enhanced radial blur is off in VR.
+    compile_pixel_shader_stereo(conditional_survey_ps)
+    compile_vertex_shader_stereo(copy_vs)
+    compile_pixel_shader_stereo(copy_color_ps)
+    compile_pixel_shader_stereo(copy_depth_ps)
+    compile_pixel_shader_stereo(downsample_ps)
+    compile_pixel_shader_stereo(movie_ps)
+    compile_pixel_shader_stereo(gamma_correction_ps)
+    compile_pixel_shader_stereo(imgui_ps)
+    compile_vertex_shader_stereo(imgui_vs)
+    compile_pixel_shader_stereo(resolve_msaa_color_2x)
+    compile_pixel_shader_stereo(resolve_msaa_color_4x)
+    compile_pixel_shader_stereo(resolve_msaa_color_8x)
+    compile_pixel_shader_stereo(resolve_msaa_depth_2x)
+    compile_pixel_shader_stereo(resolve_msaa_depth_4x)
+    compile_pixel_shader_stereo(resolve_msaa_depth_8x)
+    compile_pixel_shader_stereo(xr_blit_ps)
+    compile_pixel_shader_stereo(xr_hud_ps)
+    compile_pixel_shader_stereo(xr_output_ps)
 endif()
 
 get_property(SHADER_HEADERS GLOBAL PROPERTY MARATHON_RECOMP_SHADER_HEADERS)

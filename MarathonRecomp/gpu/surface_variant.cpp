@@ -96,7 +96,7 @@ SurfaceVariant* AcquireSurfaceVariant(uint32_t base, uint32_t width, uint32_t he
     variant->textureHolder = Video::GetRenderDevice()->createTexture(desc);
 
     RenderTextureViewDesc viewDesc;
-    viewDesc.dimension = RenderTextureViewDimension::TEXTURE_2D;
+    viewDesc.dimension = GetShaderViewDimension(RenderTextureViewDimension::TEXTURE_2D);
     viewDesc.format = variant->format;
     viewDesc.mipLevels = 1;
     variant->textureView = variant->textureHolder->createTextureView(viewDesc);

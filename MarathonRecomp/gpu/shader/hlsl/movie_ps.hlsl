@@ -1,4 +1,5 @@
 #include "../../../../tools/XenosRecomp/XenosRecomp/shader_common.h"
+#include "vr_stereo.hlsli"
 
 #ifdef __spirv__
 
@@ -25,19 +26,19 @@ cbuffer SharedConstants : register(b2, space4)
 #endif
 
 float4 shaderMain(
-    in float4 oPos : SV_Position,
+    in float4 oPos : SV_Position VR_PS_EYE_INPUTS,
     in float4 oTexCoord0 : TEXCOORD0) : SV_Target
 {
-    Texture2D<float4> textureY = g_Texture2DDescriptorHeap[s0_Texture2DDescriptorIndex];
-    Texture2D<float4> textureU = g_Texture2DDescriptorHeap[s1_Texture2DDescriptorIndex];
-    Texture2D<float4> textureV = g_Texture2DDescriptorHeap[s2_Texture2DDescriptorIndex];
+    VR_TEXTURE_2D(float4) textureY = g_Texture2DDescriptorHeap[s0_Texture2DDescriptorIndex];
+    VR_TEXTURE_2D(float4) textureU = g_Texture2DDescriptorHeap[s1_Texture2DDescriptorIndex];
+    VR_TEXTURE_2D(float4) textureV = g_Texture2DDescriptorHeap[s2_Texture2DDescriptorIndex];
     SamplerState samplerStateY = g_SamplerDescriptorHeap[s0_SamplerDescriptorIndex];
     SamplerState samplerStateU = g_SamplerDescriptorHeap[s1_SamplerDescriptorIndex];
     SamplerState samplerStateV = g_SamplerDescriptorHeap[s2_SamplerDescriptorIndex];
 
-    float y = (textureY.SampleLevel(samplerStateY, oTexCoord0.xy, 0).x - 0.0625) * 1.164;
-    float u = textureU.SampleLevel(samplerStateU, oTexCoord0.xy, 0).x - 0.5;
-    float v = textureV.SampleLevel(samplerStateV, oTexCoord0.xy, 0).x - 0.5;
+    float y = (textureY.SampleLevel(samplerStateY, VR_SAMPLE_COORD(oTexCoord0.xy, VR_PS_EYE), 0).x - 0.0625) * 1.164;
+    float u = textureU.SampleLevel(samplerStateU, VR_SAMPLE_COORD(oTexCoord0.xy, VR_PS_EYE), 0).x - 0.5;
+    float v = textureV.SampleLevel(samplerStateV, VR_SAMPLE_COORD(oTexCoord0.xy, VR_PS_EYE), 0).x - 0.5;
 
     return float4(y + 1.596 * v, y - 0.392 * u - 0.813 * v, y + 2.017 * u, 1.0);
 }

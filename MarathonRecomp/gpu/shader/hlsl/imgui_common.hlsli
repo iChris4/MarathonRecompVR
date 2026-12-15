@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../imgui/imgui_common.h"
+#include "vr_stereo.hlsli"
 
 struct PushConstants
 {
@@ -20,13 +21,14 @@ struct PushConstants
     float Outline;
 };
 
-Texture2D<float4> g_Texture2DDescriptorHeap[] : register(t0, space0);
+VR_TEXTURE_2D(float4) g_Texture2DDescriptorHeap[] : register(t0, space0);
 SamplerState g_SamplerDescriptorHeap[] : register(s0, space1);
 [[vk::push_constant]] ConstantBuffer<PushConstants> g_PushConstants : register(b0, space2);
 
 struct Interpolators
 {
     float4 Position : SV_Position;
+    VR_INTERPOLATORS
     float2 UV : TEXCOORD;
     float4 Color : COLOR;
 };

@@ -138,10 +138,13 @@ CONFIG_DEFINE_LOCALISED("VR", bool, VRCutsceneScreen, true, false);
 // world's cameras sideways by this many game units (flat only); the desktop
 // replay test, drawing each frame a second time over itself from its
 // recording, as for the right eye, with its HUD drawn apart and laid back
-// over it, as for the HUD panel (flat only).
+// over it, as for the HUD panel (flat only); the single-pass stereo shader
+// test, every shader from its stereo variant and every 2D view an array view,
+// drawing the left eye (applied at start-up).
 CONFIG_DEFINE_HIDDEN("VR", bool, VRDiagnostics, false, false);
 CONFIG_DEFINE_HIDDEN("VR", float, VRDebugEyeOffset, 0.0f, false);
 CONFIG_DEFINE_HIDDEN("VR", bool, VRDebugReplay, false, false);
+CONFIG_DEFINE_HIDDEN("VR", bool, VRDebugSinglePass, false, true);
 
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysUnlockedDebugSettings, false, false);
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysExitVehicles, false, false);

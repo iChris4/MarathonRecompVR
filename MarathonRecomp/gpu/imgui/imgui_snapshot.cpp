@@ -335,7 +335,7 @@ void ImFontAtlasSnapshot::Init(bool in_isInstaller)
 
     RenderTextureViewDesc textureViewDesc;
     textureViewDesc.format = textureDesc.format;
-    textureViewDesc.dimension = RenderTextureViewDimension::TEXTURE_2D;
+    textureViewDesc.dimension = GetShaderViewDimension(RenderTextureViewDimension::TEXTURE_2D);
     textureViewDesc.mipLevels = 1;
     FontTexture->textureView = FontTexture->texture->createTextureView(textureViewDesc);
 

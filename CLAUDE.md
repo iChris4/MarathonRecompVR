@@ -97,7 +97,7 @@ MarathonRecomp/            Host runtime (the executable)
   hid/                       SDL3 input: HID manager, peripherals (gamepad, keyboard, mouse), users
   xr/                        OpenXR VR mode (see VR section)
 MarathonRecompResources/   SUBMODULE: images, fonts, sounds embedded via BIN2C
-tools/                     XenonRecomp, XenosRecomp (sonicnext-dev forks, submodules), u8extract, ...
+tools/                     XenonRecomp (sonicnext-dev fork), XenosRecomp (iChris4 fork, see VR), submodules; u8extract, ...
 thirdparty/                plume (RHI: D3D12/Vulkan/Metal), SDL3, SDL_mixer, imgui, implot, vcpkg, ffmpeg-core...
 ```
 
@@ -168,7 +168,7 @@ There are three ways to hook:
 **Shader constants.**
 - The guest writes them through `BeginShaderConstantF4` (`sub_825466E8`).
 - At each draw they are flushed: `FlushRenderStateForMainThread` hands them to the render thread, which uploads them in `FlushRenderStateForRenderThread`.
-- `SharedConstants` occupy c0 to c19: c17.y is `swappedBlendWeights` and c18 is `clipPlane`. New host shared constants must start at c20.
+- `SharedConstants` occupy c0 to c19: c17.y is `swappedBlendWeights` and c18 is `clipPlane`. In OpenXR builds, c20.x is single-pass stereo's eye mode and c21–c22 its clip planes per eye (see "Single-pass stereo"). New host shared constants must start at c23.
 
 **Frame flow.**
 - `DocMarathonState::Update` calls `Video::WaitOnSwapChain` before the game's update.
@@ -189,6 +189,10 @@ There are three ways to hook:
 1. Create `gpu/shader/hlsl/<name>.hlsl`, with entry point `shaderMain`.
 2. Add `compile_pixel_shader(name)` or `compile_vertex_shader(name)` to `MarathonRecomp/CMakeLists.txt`. On Apple, every compiled shader also needs a `.metal` file in `gpu/shader/msl`.
 3. Create it with `CREATE_SHADER(name)` (`video_internal.h`). The generated `gpu/shader/shaders.h` includes every compiled header.
+4. If it reads the texture heap or draws into the back buffer, it also needs a stereo variant for single-pass stereo:
+   - write it with the macros of `gpu/shader/hlsl/vr_stereo.hlsli`;
+   - add `compile_pixel_shader_stereo(name)` or `compile_vertex_shader_stereo(name)` under `if (MARATHON_RECOMP_OPENXR)`;
+   - create it with `CREATE_SHADER_STEREO(name)`.
 
 ## Adding a user option
 
@@ -201,6 +205,7 @@ There are three ways to hook:
 ## Conventions
 
 - **Formatting:** Allman braces, 4-space indent. New files are LF and UTF-8 without BOM. `core.autocrlf` is on, so files check out as CRLF; don't write a BOM. PowerShell 5.1 `Set-Content -Encoding utf8` adds a BOM, so edit files with the editor tools or Bash instead.
+- **Line endings:** `MarathonRecomp/CMakeLists.txt` is stored CRLF in the index, unlike most files: keep it CRLF. Check a file's line endings with `git ls-files --eol`, not with Git Bash's grep.
 - **Includes:** angle brackets, relative to `MarathonRecomp/`. Every runtime `.cpp` file gets `stdafx.h` as its precompiled header.
 - **Logging:** `LOG*` macros from `os/logger.h`, using fmt syntax.
 - **Generated files:** never edit `ppc/*`, `shader_cache.cpp`, `*.dxil.h`/`*.spirv.h`, or the BIN2C output under `res/`.
@@ -233,11 +238,13 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   | `VRDiagnostics` | Logs the camera markers and passes every 5 s. Writes `vr_shader_constants.txt` (every shader's constant table) to the user folder, and the whole log to `vr_log.txt` there (`os::logger::OpenFile`, flushed per line), to read after a headset session |
   | `VRDebugEyeOffset` | Desktop stereo test, flat only: the world's main cameras swing sideways by this many game units, with a 4 s period, through the per-eye patch |
   | `VRDebugReplay` | Desktop replay test, flat only: each frame is drawn a second time over itself from its recording, as for the right eye. In frames with a world, the HUD is drawn apart as for the HUD panel and laid back over the picture (`CompositeVRHud`). The picture should look unchanged |
+  | `VRDebugSinglePass` | Single-pass stereo test, after a restart: every shader from its stereo variant and every 2D view an array view, drawing eye 0 into layer 0. Flat, or in the headset with replay. The picture should look unchanged |
 
 - Without a runtime or headset, the game falls back to flat and logs why.
 
 ### Build
 - The CMake option `MARATHON_RECOMP_OPENXR` is Windows-only, on by default, and requires `MARATHON_RECOMP_D3D12`. It defines `MARATHON_RECOMP_OPENXR`. Sessions run on D3D12 or Vulkan.
+- The option is declared in the top-level `CMakeLists.txt`, so that `MarathonRecompLib` sees it. It builds XenosRecomp with `MARATHON_RECOMP_VR_STEREO`, which compiles every game shader a second time as its stereo variant (see "Single-pass stereo").
 - It uses vcpkg's `openxr-loader` 1.1.60, linked statically.
 - The `xr_*` host shaders are compiled only under the option, because they have no Metal versions.
 - Builds without the option get inline no-op stubs from `xr/xr.h`.
@@ -478,10 +485,53 @@ Nothing is the limit: the headset paces the game.
 
 The only flag is a harmless one. The orthographic `radermap` pass draws the radar into the MSAA HDR surface, which is copied into the 983×983 `radermap` texture (1 layer). Both layers would hold the same radar, so copying layer 0 loses nothing.
 
-**Phase 1** (plume's layered rendering, the commits above) is committed:
+**Phase 1** (plume's layered rendering, the commits above) is committed and confirmed in the headset:
 - `[VR] Vertex shaders can/cannot choose the render target layer and viewport` is logged at device creation, in VR or with `VRDiagnostics`. Both APIs can on this machine's GPU;
-- it builds with the option on and off, and the flat menus look unchanged on D3D12 and on Vulkan, at 60 fps;
-- the headset check is still to come.
+- it builds with the option on and off, and the flat menus look unchanged on D3D12 and on Vulkan, at 60 fps.
+
+**Phase 2** (the stereo shader variants) is in progress.
+
+- **XenosRecomp:**
+  - it comes from `iChris4/XenosRecomp`, branch `marathon-vr-single-pass`, on sonicnext-dev's `e49dd44`;
+  - built with `MARATHON_RECOMP_VR_STEREO`, it recompiles each shader a second time with `stereo = true` (`#define VR_STEREO`), into DXIL and SPIR-V caches of their own (`g_compressedStereoDxilCache`, `g_compressedStereoSpirvCache`). There is no Metal variant;
+  - each `ShaderCacheEntry` gains `stereoDxilOffset/Size` and `stereoSpirvOffset/Size`, which are 0 without it;
+  - its single-file mode takes `--stereo` as a 4th argument.
+- **What the stereo variant changes** (`shader_common.h`, `shader_recompiler.cpp`):
+  - **The eye** is computed first: from `SV_InstanceID` in the vertex shader (`VR_STEREO_EYE`), and passed to the pixel shader as `nointerpolation uint EYE`.
+  - **Layer and viewport:** the vertex shader also writes `SV_RenderTargetArrayIndex` and `SV_ViewportArrayIndex`: the eye on a layered target, else 0.
+  - **Signature:** the position, the eye, the layer and the viewport, then the interpolators. The pixel shader declares the layer and the viewport too on D3D12 (not on SPIR-V), so that the registers match.
+  - **Constants:** vertex constants come in two blocks of 256 registers, eye 0's then eye 1's (`g_vrConstantBlock`). Pixel constants stay one block.
+  - **Per-eye slots:** the clip distance uses the eye's plane. The conditional survey and conditional rendering use the eye's slot, `index + eye·64`.
+  - **Textures:** 2D textures are read as `Texture2DArray`, at layer `eye`. The layer is clamped, so a texture of one layer gives its own.
+- **Eye mode:** `g_VREyeMode`, at c20.x. Its bits are those of Unleashed:
+
+  | Bits | Meaning |
+  |---|---|
+  | `VR_STEREO_EYE_MODE_MASK` = 3 | 0 or 1 forces an eye; 2 (`PARITY`) takes it from the instance's parity |
+  | `VR_STEREO_LAYERED` = 4 | the target has a layer per eye |
+  | `VR_STEREO_SHARED_VERTEX_CONSTANTS` = 16 | both eyes read the first vertex block |
+
+- **Clip planes:** one per eye, at c21–c22 (`SharedConstants::vrClipPlanes`). For now the host writes `clipPlane` into both, patched or not.
+- **Host shaders:**
+  - `gpu/shader/hlsl/vr_stereo.hlsli` holds the macros: array textures, the layer outputs, the eye inputs, and a source layer clamped to the texture's.
+  - Each host shader except `enhanced_burnout_blur_*` gets a `.stereo` variant (`compile_*_shader_stereo`, compiled with `-DVR_STEREO`). `CREATE_SHADER_STEREO` picks it when `g_vrSinglePass` is set.
+  - While single-pass is on, the radial blur is off and its enhanced replacement unused.
+- **Loading:**
+  - `g_vrSinglePass` is decided in `CreateHostDevice`, before `LoadEmbeddedResources`, which then decompresses the stereo cache. `GetOrLinkShader` reads the stereo offsets.
+  - It needs `vertexShaderLayerAndViewport` and a stereo cache.
+  - For now only `VRDebugSinglePass` sets it, and logs `[VR] Single-pass stereo on (the left eye, for [VR] VRDebugSinglePass).`
+- **Views:** while single-pass is on, every 2D shader view is an array view (`GetShaderViewDimension`, `video.h`). That covers:
+  - game textures and surfaces, and surface variants;
+  - DDS and stb textures, and the ImGui font;
+  - the null descriptors;
+  - the intermediary, the HUD texture and the eye output (`SetHostTextureDescriptor`).
+
+  `GuestBaseTexture::viewDimension` keeps the logical dimension, for binding and framebuffers.
+- **Cost:** OpenXR builds compile all 914 game shaders twice. The stereo caches are 1.2 MB (DXIL) and 1.0 MB (SPIR-V) compressed, about as much as the plain ones.
+- **Checks so far:**
+  - it builds with the option on and off;
+  - the flat title screen is unchanged on D3D12 and on Vulkan, with and without `VRDebugSinglePass`, at 60 fps;
+  - the headset check is still to come.
 
 ### Workflow
 Each phase ends with these steps:

@@ -29,6 +29,7 @@
 #include <patches/csd_modifier_manager.h>
 #include <plume_render_interface.h>
 #include <ranges>
+#include <shader/shader_cache.h>
 #include <ui/achievement_menu.h>
 #include <ui/achievement_overlay.h>
 #include <ui/black_bar.h>
@@ -101,7 +102,19 @@ struct SharedConstants
     float alphaThreshold{};
     uint32_t conditionalSurveyIndex{};
     uint32_t conditionalRenderingIndex{};
+#ifdef MARATHON_RECOMP_OPENXR
+    // VR single-pass stereo (shader_common.h): the eye mode, and each eye's
+    // clip plane.
+    uint32_t vrEyeMode{};
+    uint32_t vrPadding[3]{};
+    float vrClipPlanes[2][4]{};
+#endif
 };
+
+#ifdef MARATHON_RECOMP_OPENXR
+static_assert(offsetof(SharedConstants, vrEyeMode) == 320);
+static_assert(offsetof(SharedConstants, vrClipPlanes) == 336);
+#endif
 
 // Depth bias values here are only used when the render device has 
 // dynamic depth bias capability enabled. Otherwise, they get unused
@@ -290,6 +303,7 @@ static std::unique_ptr<GuestSurface> g_backBufferHolder;
 static GuestSurface* g_backBuffer;
 
 static std::unique_ptr<RenderTexture> g_intermediaryBackBufferTexture;
+static std::unique_ptr<RenderTextureView> g_intermediaryBackBufferTextureView; // Single-pass stereo.
 static uint32_t g_intermediaryBackBufferTextureWidth;
 static uint32_t g_intermediaryBackBufferTextureHeight;
 static uint32_t g_intermediaryBackBufferTextureDescriptorIndex;
@@ -300,6 +314,7 @@ static std::unique_ptr<RenderPipeline> g_gammaCorrectionPipeline;
 // the format the OpenXR swapchains can be copied from. Copied into the headset's
 // image and scaled into the window.
 static std::unique_ptr<RenderTexture> g_vrOutputTexture;
+static std::unique_ptr<RenderTextureView> g_vrOutputTextureView; // Single-pass stereo.
 static std::unique_ptr<RenderFramebuffer> g_vrOutputFramebuffer;
 static uint32_t g_vrOutputTextureWidth;
 static uint32_t g_vrOutputTextureHeight;
@@ -349,6 +364,29 @@ static std::unique_ptr<RenderPipeline> g_imHudAdditivePipeline;
 
 std::unique_ptr<RenderDescriptorSet> g_textureDescriptorSet;
 static std::unique_ptr<RenderDescriptorSet> g_samplerDescriptorSet;
+
+#ifdef MARATHON_RECOMP_OPENXR
+bool g_vrSinglePass;
+#endif
+
+// Puts a host texture the shaders read into the descriptor set: through an
+// array view while single-pass stereo is on (GetShaderViewDimension), which
+// lives in view.
+static void SetHostTextureDescriptor(uint32_t descriptorIndex, RenderTexture* texture, RenderFormat format, std::unique_ptr<RenderTextureView>& view)
+{
+    view.reset();
+
+    if (g_vrSinglePass)
+    {
+        RenderTextureViewDesc viewDesc;
+        viewDesc.format = format;
+        viewDesc.dimension = GetShaderViewDimension(RenderTextureViewDimension::TEXTURE_2D);
+        viewDesc.mipLevels = 1;
+        view = texture->createTextureView(viewDesc);
+    }
+
+    g_textureDescriptorSet->setTexture(descriptorIndex, texture, RenderTextureLayout::SHADER_READ, view.get());
+}
 
 static std::unique_ptr<RenderBuffer> g_conditionalSurveyBuffer;
 static std::unique_ptr<RenderDescriptorSet> g_conditionalSurveyDescriptorSet;
@@ -1045,8 +1083,8 @@ static void CreateImGuiBackend()
     pipelineLayoutBuilder.end();
     g_imPipelineLayout = pipelineLayoutBuilder.create(g_device.get());
 
-    auto vertexShader = CREATE_SHADER(imgui_vs);
-    auto pixelShader = CREATE_SHADER(imgui_ps);
+    auto vertexShader = CREATE_SHADER_STEREO(imgui_vs);
+    auto pixelShader = CREATE_SHADER_STEREO(imgui_ps);
 
     RenderInputElement inputElements[3];
     inputElements[0] = RenderInputElement("POSITION", 0, 0, RenderFormat::R32G32_FLOAT, 0, offsetof(ImDrawVert, pos));
@@ -1145,7 +1183,7 @@ static void UpdateVRHudSurface(uint32_t width, uint32_t height)
     g_vrHudSurface->width = width;
     g_vrHudSurface->height = height;
     g_vrHudSurface->layout = RenderTextureLayout::UNKNOWN;
-    g_textureDescriptorSet->setTexture(g_vrHudSurface->descriptorIndex, g_vrHudSurface->texture, RenderTextureLayout::SHADER_READ);
+    SetHostTextureDescriptor(g_vrHudSurface->descriptorIndex, g_vrHudSurface->texture, BACKBUFFER_FORMAT, g_vrHudSurface->textureView);
 }
 
 static void BeginCommandList()
@@ -1173,7 +1211,7 @@ static void BeginCommandList()
             Video::WaitForGPU(); // Fine to wait for GPU, this'll only happen during resize.
 
             g_intermediaryBackBufferTexture = g_device->createTexture(RenderTextureDesc::Texture2D(width, height, 1, BACKBUFFER_FORMAT, RenderTextureFlag::RENDER_TARGET));
-            g_textureDescriptorSet->setTexture(g_intermediaryBackBufferTextureDescriptorIndex, g_intermediaryBackBufferTexture.get(), RenderTextureLayout::SHADER_READ);
+            SetHostTextureDescriptor(g_intermediaryBackBufferTextureDescriptorIndex, g_intermediaryBackBufferTexture.get(), BACKBUFFER_FORMAT, g_intermediaryBackBufferTextureView);
 
             g_intermediaryBackBufferTextureWidth = width;
             g_intermediaryBackBufferTextureHeight = height;
@@ -1204,7 +1242,7 @@ static void BeginCommandList()
 
             g_vrOutputFramebuffer.reset();
             g_vrOutputTexture = g_device->createTexture(RenderTextureDesc::Texture2D(outputWidth, outputHeight, 1, VR::GetImageFormat(), RenderTextureFlag::RENDER_TARGET));
-            g_textureDescriptorSet->setTexture(g_vrOutputTextureDescriptorIndex, g_vrOutputTexture.get(), RenderTextureLayout::SHADER_READ);
+            SetHostTextureDescriptor(g_vrOutputTextureDescriptorIndex, g_vrOutputTexture.get(), VR::GetImageFormat(), g_vrOutputTextureView);
 
             RenderFramebufferDesc framebufferDesc;
             const RenderTexture* colorAttachment = g_vrOutputTexture.get();
@@ -1466,8 +1504,6 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
 
     g_capabilities = g_device->getCapabilities();
 
-    LoadEmbeddedResources();
-
     constexpr uint64_t LowEndMemoryLimit = 2048ULL * 1024ULL * 1024ULL;
     RenderDeviceDescription deviceDescription = g_device->getDescription();
     bool lowEndType = deviceDescription.type != RenderDeviceType::UNKNOWN && deviceDescription.type != RenderDeviceType::DISCRETE;
@@ -1525,13 +1561,36 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     if (VR::IsActive())
         HID::AttachVRGamepad();
 
-    // Single-pass stereo (to come) needs vertex shaders that pick the layer and
-    // the viewport they draw into.
+    // Single-pass stereo needs vertex shaders that pick the layer and the
+    // viewport they draw into.
     if (VR::IsActive() || Config::VRDiagnostics)
     {
         LOGFN("[VR] Vertex shaders {} choose the render target layer and viewport (for single-pass stereo).",
             g_capabilities.vertexShaderLayerAndViewport ? "can" : "cannot");
     }
+
+#ifdef MARATHON_RECOMP_OPENXR
+    // Single-pass stereo: every shader from its stereo variant, and every 2D
+    // view an array view, decided before any of them exists. For now only
+    // [VR] VRDebugSinglePass's test turns it on, drawing the left eye.
+    if (Config::VRDebugSinglePass)
+    {
+        const size_t stereoCacheSize = (g_backend == Backend::VULKAN) ?
+            g_stereoSpirvCacheDecompressedSize : g_stereoDxilCacheDecompressedSize;
+
+        if (!g_capabilities.vertexShaderLayerAndViewport)
+            LOGN_WARNING("[VR] Single-pass stereo off: vertex shaders cannot choose the render target layer.");
+        else if (stereoCacheSize == 0)
+            LOGN_WARNING("[VR] Single-pass stereo off: the build has no stereo shaders.");
+        else
+            g_vrSinglePass = true;
+
+        if (g_vrSinglePass)
+            LOGN("[VR] Single-pass stereo on (the left eye, for [VR] VRDebugSinglePass).");
+    }
+#endif
+
+    LoadEmbeddedResources();
 
     if (g_backend == Backend::D3D12)
     {
@@ -1619,7 +1678,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
         case TEXTURE_DESCRIPTOR_NULL_TEXTURE_2D_ARRAY:
             desc.dimension = RenderTextureDimension::TEXTURE_2D;
             desc.arraySize = 1;
-            viewDesc.dimension = RenderTextureViewDimension::TEXTURE_2D;
+            viewDesc.dimension = GetShaderViewDimension(RenderTextureViewDimension::TEXTURE_2D);
             break;
 
         case TEXTURE_DESCRIPTOR_NULL_TEXTURE_CUBE:
@@ -1688,9 +1747,9 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
 
     g_pipelineLayout = pipelineLayoutBuilder.create(g_device.get());
 
-    g_copyShader = CREATE_SHADER(copy_vs);
-    g_copyColorShader = CREATE_SHADER(copy_color_ps);
-    auto copyDepthShader = CREATE_SHADER(copy_depth_ps);
+    g_copyShader = CREATE_SHADER_STEREO(copy_vs);
+    g_copyColorShader = CREATE_SHADER_STEREO(copy_color_ps);
+    auto copyDepthShader = CREATE_SHADER_STEREO(copy_depth_ps);
 
     RenderGraphicsPipelineDesc desc;
     desc.pipelineLayout = g_pipelineLayout.get();
@@ -1702,9 +1761,9 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     desc.depthTargetFormat = RenderFormat::D32_FLOAT_S8_UINT;
     g_copyDepthPipeline = g_device->createGraphicsPipeline(desc);
 
-    g_resolveMsaaColorShaders[0] = CREATE_SHADER(resolve_msaa_color_2x);
-    g_resolveMsaaColorShaders[1] = CREATE_SHADER(resolve_msaa_color_4x);
-    g_resolveMsaaColorShaders[2] = CREATE_SHADER(resolve_msaa_color_8x);
+    g_resolveMsaaColorShaders[0] = CREATE_SHADER_STEREO(resolve_msaa_color_2x);
+    g_resolveMsaaColorShaders[1] = CREATE_SHADER_STEREO(resolve_msaa_color_4x);
+    g_resolveMsaaColorShaders[2] = CREATE_SHADER_STEREO(resolve_msaa_color_8x);
 
     for (size_t i = 0; i < std::size(g_resolveMsaaDepthPipelines); i++)
     {
@@ -1712,13 +1771,13 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
         switch (i)
         {
         case 0:
-            pixelShader = CREATE_SHADER(resolve_msaa_depth_2x);
+            pixelShader = CREATE_SHADER_STEREO(resolve_msaa_depth_2x);
             break;
         case 1:
-            pixelShader = CREATE_SHADER(resolve_msaa_depth_4x);
+            pixelShader = CREATE_SHADER_STEREO(resolve_msaa_depth_4x);
             break;
         case 2:
-            pixelShader = CREATE_SHADER(resolve_msaa_depth_8x);
+            pixelShader = CREATE_SHADER_STEREO(resolve_msaa_depth_8x);
             break;
         }
 
@@ -1736,7 +1795,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
     CreateReplacementShaders();
     CreateImGuiBackend();
 
-    auto gammaCorrectionShader = CREATE_SHADER(gamma_correction_ps);
+    auto gammaCorrectionShader = CREATE_SHADER_STEREO(gamma_correction_ps);
 
     desc = {};
     desc.pipelineLayout = g_pipelineLayout.get();
@@ -1766,7 +1825,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
 #ifdef MARATHON_RECOMP_OPENXR
     if (VR::IsActive())
     {
-        auto hudShader = CREATE_SHADER(xr_hud_ps);
+        auto hudShader = CREATE_SHADER_STEREO(xr_hud_ps);
 
         desc = {};
         desc.pipelineLayout = g_pipelineLayout.get();
@@ -1777,7 +1836,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
         desc.renderTargetCount = 1;
         g_vrHudOutputPipeline = g_device->createGraphicsPipeline(desc);
 
-        auto outputShader = CREATE_SHADER(xr_output_ps);
+        auto outputShader = CREATE_SHADER_STEREO(xr_output_ps);
 
         desc = {};
         desc.pipelineLayout = g_pipelineLayout.get();
@@ -1788,7 +1847,7 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
         desc.renderTargetCount = 1;
         g_vrOutputPipeline = g_device->createGraphicsPipeline(desc);
 
-        auto mirrorShader = CREATE_SHADER(xr_blit_ps);
+        auto mirrorShader = CREATE_SHADER_STEREO(xr_blit_ps);
 
         desc = {};
         desc.pipelineLayout = g_pipelineLayout.get();
@@ -4924,10 +4983,20 @@ static void FlushRenderStateForRenderThread()
         // VR: the clip plane through this draw's camera patch, on a copy.
         SharedConstants patchedShared;
 
-        if (g_vrPatchClipPlane)
+        if (g_vrPatchClipPlane || g_vrSinglePass)
         {
             patchedShared = g_sharedConstants;
-            VRPatchClipPlane(patchedShared.clipPlane);
+
+            if (g_vrPatchClipPlane)
+                VRPatchClipPlane(patchedShared.clipPlane);
+
+        #ifdef MARATHON_RECOMP_OPENXR
+            // Single-pass stereo's shaders read each eye's clip plane: both are
+            // the one this draw has (each eye being drawn by its own pass).
+            for (auto& plane : patchedShared.vrClipPlanes)
+                memcpy(plane, patchedShared.clipPlane, sizeof(plane));
+        #endif
+
             shared = &patchedShared;
         }
 

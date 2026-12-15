@@ -105,6 +105,24 @@ struct TextureDescriptorAllocator
 extern TextureDescriptorAllocator g_textureDescriptorAllocator;
 extern std::unique_ptr<RenderDescriptorSet> g_textureDescriptorSet;
 
+// VR single-pass stereo (see shader_common.h), decided at device creation
+// before any shader or texture view exists: every shader comes from its
+// stereo variant, which reads 2D textures as arrays.
+#ifdef MARATHON_RECOMP_OPENXR
+extern bool g_vrSinglePass;
+#else
+inline constexpr bool g_vrSinglePass = false;
+#endif
+
+// The dimension of a view the shaders read: while single-pass stereo is on, 2D
+// views are array views (of one layer or more). A texture keeps its own
+// dimension (GuestBaseTexture::viewDimension) for binding.
+inline RenderTextureViewDimension GetShaderViewDimension(RenderTextureViewDimension dimension)
+{
+    return g_vrSinglePass && dimension == RenderTextureViewDimension::TEXTURE_2D ?
+        RenderTextureViewDimension::TEXTURE_2D_ARRAY : dimension;
+}
+
 struct GuestSamplerState
 {
     be<uint32_t> data[6];

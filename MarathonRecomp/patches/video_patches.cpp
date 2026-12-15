@@ -197,8 +197,9 @@ void FurtherObjectShadows(PPCRegister& scope)
 
 bool DisableRadialBlur()
 {
-    // VR: a blur around the screen's centre does not belong in the eyes.
-    return Config::RadialBlur == ERadialBlur::Off || VR::IsActive();
+    // VR: a blur around the screen's centre does not belong in the eyes. The
+    // enhanced blur's shaders have no single-pass stereo variant either.
+    return Config::RadialBlur == ERadialBlur::Off || VR::IsActive() || g_vrSinglePass;
 }
 
 bool DisableKingdomValleyMist()

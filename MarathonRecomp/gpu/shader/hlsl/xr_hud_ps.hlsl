@@ -1,4 +1,5 @@
 #include "../../../../tools/XenosRecomp/XenosRecomp/shader_common.h"
+#include "vr_stereo.hlsli"
 
 // VR: the HUD panel's texture (the game's 2D and ImGui, premultiplied by their
 // coverage, in the game's gamma) stretched over a headset image. Its colours
@@ -33,11 +34,11 @@ float LinearToSrgb(float value)
     return value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1.0 / 2.4) - 0.055;
 }
 
-float4 shaderMain(in float4 position : SV_Position) : SV_Target
+float4 shaderMain(in float4 position : SV_Position VR_PS_EYE_INPUTS) : SV_Target
 {
-    Texture2D<float4> texture = g_Texture2DDescriptorHeap[g_TextureDescriptorIndex];
+    VR_TEXTURE_2D(float4) texture = g_Texture2DDescriptorHeap[g_TextureDescriptorIndex];
 
-    float4 color = texture.SampleLevel(g_SamplerDescriptorHeap[0], position.xy * g_InverseOutputSize, 0);
+    float4 color = texture.SampleLevel(g_SamplerDescriptorHeap[0], VR_SAMPLE_COORD(position.xy * g_InverseOutputSize, VR_PS_EYE), 0);
     if (color.a <= 1.0 / 512.0)
         return 0.0;
 

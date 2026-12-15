@@ -50,6 +50,12 @@ if (NOT WIN32)
     add_compile_options("$<$<CONFIG:Release>:-g>")
 endif()
 
+if (WIN32)
+    # Here rather than in MarathonRecomp, since MarathonRecompLib's shader
+    # recompilation also depends on it.
+    option(MARATHON_RECOMP_OPENXR "Add OpenXR (VR) support, with D3D12 or Vulkan" ON)
+endif()
+
 add_subdirectory(${MARATHON_RECOMP_THIRDPARTY_ROOT})
 add_subdirectory(${MARATHON_RECOMP_TOOLS_ROOT})
 

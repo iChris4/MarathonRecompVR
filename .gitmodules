@@ -6,7 +6,8 @@
 	url = https://github.com/redorav/ddspp.git
 [submodule "tools/XenosRecomp"]
 	path = tools/XenosRecomp
-	url = https://github.com/sonicnext-dev/XenosRecomp.git
+	url = https://github.com/iChris4/XenosRecomp.git
+	branch = marathon-vr-single-pass
 [submodule "thirdparty/msdf-atlas-gen"]
 	path = thirdparty/msdf-atlas-gen
 	url = https://github.com/Chlumsky/msdf-atlas-gen.git
