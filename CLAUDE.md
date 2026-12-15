@@ -288,8 +288,11 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
   - C is cached per camera applied, eye, offset and whether at infinity.
 - **Logs (`VRDiagnostics`):**
   - every 5 s: draws, perspective draws and those outside the world passes (by shader, camera and target), the marker's P and V compared with c84 and c76, the cameras applied, and the player in the main camera's view;
-  - each new frame structure, at most one every 5 s: the passes in order, with camera type, target, draw counts and checks;
-  - every 5 s: the named render targets the draws through a camera read (by shaders, camera type and target), a sample of the lens flare and balloon icon draws (vertices and matrices), and the first reflection camera against the last main camera.
+  - each new frame structure, at most one every 5 s: the passes in order, with camera type, target, draw counts, checks and their first 3 post-processing pixel shaders;
+  - every 5 s: the named render targets the draws through a camera read (by shaders, camera type and target), a sample of the lens flare and balloon icon draws (vertices and matrices), and the first reflection camera against the last main camera;
+  - every 5 s: the textures a frame reads before it copies into them (`VROnTextureCopy`, called by `StretchRect`), with their readers, the frames since their last copy and whether the frame copies into them later; and the draws neither through a camera nor 2D (the post-processing), by shaders, camera type and target.
+  - Only the samplers a pixel shader declares count as read (`VRShaderInfo::samplers`).
+  - The post-processing logs label a shader with its file and the first 8 hex digits of its hash, as in `vr_shader_constants.txt`. A shader found in several `.fxo` files carries one of their names: the plain copy `62573AB4` is listed under `BurnoutBlurFilter.fxo`.
 - `patches/debug_patches.cpp` (`Player::Object::Update`) feeds the player's position to the logs.
 
 ### Stereo: frame replay (`video.cpp`, `video_vr.cpp`)
@@ -313,12 +316,23 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
   - The title screen's background is a movie (`sound\title_loop_GBn.wmv`, its music too). Its frames have world passes without draws through a camera, so they were flat already.
 - **Split screen:** a frame that applies two different main camera objects in `main` world passes stops patching and is drawn flat. So are the next 60 frames after the last one that does. Both changes are logged.
 - **Culling:** `sub_82590938` (`CameraImp`'s culling frustum) is wrapped to set a flag. In VR, `CameraImp_SetFOV` then raises the culling field of view to `VRCullingFieldOfView`; the projection keeps the game's 45°.
-- **Radial blur** is off in VR (`DisableRadialBlur`).
+- **Radial blur** is off in VR (`DisableRadialBlur`). It is `BurnoutBlurFilter`, whose shaders upstream's `RadialBlur` option replaces when set to Enhanced.
+- **Effects across frames and post-processing.** Checked with `VRDiagnostics` in a headset session through Wave Ocean A and B, Soleanna and Aquatic Base. None needs a change:
+  - No frame reads a texture and then copies into it, so no effect carries a picture into the next frame: there is no luminance adaptation and no feedback. The textures read before the frame copies into them are stale ones the game stops refreshing, the same for both eyes:
+    - `reflection0` in Aquatic Base, read by `Water03`, copied into hundreds to thousands of frames earlier;
+    - `csm` on the menus that show the characters, which have no shadow passes.
+  - The post-processing runs within the frame on its own picture, so each eye's replay runs it again:
+    1. `rt_restoration` into `framebuffer_hdr`;
+    2. a copy into `framebuffer0`;
+    3. bloom's chain (`framebuffer_1_4_0`…`framebuffer_1_32_1`, `BloomFilter`);
+    4. the copy into the back buffer.
+  - `DepthOfFieldFilter` and `MotionBlurFilter` are loaded at start-up but never drew, and no render script names them.
+  - `RenderAction::Capture` (the HDR copy, OpticalCamouflage's `capture0`) is a `StretchRect` within the frame, replayed per eye.
+  - `pe.fxo`'s `c_UserView` (c210–c221, in `pe_2_01`) brings the particle into the camera's view space; it is then projected through `g_MatP`, which is patched.
+  - `MefiressSpecific`'s `c_mTexViewProj` projects `user_texture` onto the world by position. The `user0` pass of `render_firstmefiress` draws that texture, through a camera that is not patched. The matrix and the texture come from the same camera, so the lookup is the same in both eyes. Not yet seen at the boss.
 - **Known for later:**
-  - Effects that read the previous frame (luminance adaptation) see the other eye's result.
-  - The shadow passes are drawn again for the right eye.
+  - The shadow passes are drawn again for the right eye, with the same result: GPU time only.
   - A dynamic vertex buffer rewritten within a frame would show its last contents in the right eye.
-  - `BurnoutBlurFilter`, `MotionBlurFilter` and `DepthOfFieldFilter` stay on.
 - **Desktop check:** `VRDebugReplay` exercises restore and replay without a headset.
 
 ### HUD panel (`video.cpp`, `video_vr.cpp`, `xr.cpp`)
@@ -392,7 +406,11 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 - cutscenes drawn in 3D by the engine go on the floating screen, and the world returns to stereo with the HUD panel when the player gets control;
 - it builds with the option on and off, and the flat title screen is unchanged.
 
-Still to do in Phase 5: the other per-eye effects (bloom and luminance history, `RenderAction::Capture`, `MefiressSpecific`'s `c_mTexViewProj`, `pe.fxo`'s `c_UserView`).
+**Phase 5, leftovers** (the other per-eye effects) are settled, without a change to the picture. See "Effects across frames and post-processing":
+- the diagnostics for textures from earlier frames and for the post-processing are committed;
+- a headset session in Wave Ocean A and B, Soleanna and Aquatic Base found no effect that needs a change, and held 60 fps per eye with `VRDiagnostics` on;
+- it builds with the option on and off, and the flat title screen is unchanged;
+- still to see: `MefiressSpecific` at the first Mephiles boss.
 
 **Phase 6** (comfort settings and the options tab) is committed and confirmed in the headset:
 - the VR tab in the options menu and its settings, including the horizon lock (`VRLockRoll`, `VRLockPitch`);

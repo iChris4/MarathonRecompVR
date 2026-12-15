@@ -393,8 +393,10 @@ struct VRShaderInfo
     // The 2D/HUD shader set (csd, csdBG, font, gindows, MaskCopyFilter), by file name.
     bool twoD = false;
 
-    // The constant table declares a sampler (the shader reads a texture).
+    // The constant table declares a sampler (the shader reads a texture), and
+    // which (bit i: s<i>).
     bool sampled = false;
+    uint16_t samplers = 0;
 
     // Vertex shaders that place quads on the screen around a point the camera
     // projects (lensflare: the sun; balloonicon: the icons over people's

@@ -273,7 +273,12 @@ void VRParseShaderConstants(GuestShader* shader, const be<uint32_t>* function, u
                 dump += fmt::format(" {} {}{}x{}", name, registerSet < std::size(RegisterPrefixes) ? RegisterPrefixes[registerSet] : '?', registerIndex, registerCount);
 
             if (registerSet == RegisterSetSampler)
+            {
                 info.sampled = true;
+
+                for (uint32_t s = registerIndex; s < uint32_t(registerIndex) + std::max<uint32_t>(registerCount, 1) && s < 16; s++)
+                    info.samplers |= uint16_t(1u << s);
+            }
 
             if (registerSet != RegisterSetFloat4)
                 continue;
@@ -630,6 +635,8 @@ struct VRPassLog
     uint32_t hudDraws = 0; // On the HUD panel.
     uint32_t coverDraws = 0; // Covering the HUD panel too.
     std::string firstShader; // The first draw through a camera.
+    std::string screenShaders; // The first 3 pixel shaders of draws neither through a camera nor 2D.
+    uint32_t screenShaderCount = 0;
 
     // At the first draw declaring g_MatP: the largest difference from the
     // marker's projection (its rows as the registers, and its columns; see
@@ -694,9 +701,39 @@ struct VRStatistics
     std::unordered_map<std::string, uint32_t> watched;
     std::unordered_map<std::string, std::string> watchedSample;
     std::string reflection;
+
+    // Textures the frame reads before it copies into them (see
+    // VROnTextureCopy), by name: the draws and frames that did, the frames of
+    // those that copied into them afterwards, the frames since the last copy,
+    // and the first readers.
+    struct HistoryRead
+    {
+        uint32_t draws = 0;
+        uint32_t frames = 0;
+        uint32_t rewritten = 0;
+        uint64_t minAge = UINT64_MAX;
+        uint64_t maxAge = 0;
+        uint32_t readerCount = 0;
+        std::string readers;
+    };
+
+    std::unordered_map<std::string, HistoryRead> history;
+
+    // Draws neither through a camera nor 2D (the post-processing filters), by
+    // shaders, camera type and target.
+    std::unordered_map<std::string, uint32_t> screen;
 };
 
 static VRStatistics g_vrStatistics;
+
+// Textures holding an earlier frame's picture: a frame that reads a texture
+// before it copies into it (StretchRect) reads what an earlier frame left
+// there, and the right eye's replay what the left eye's pass left. The left
+// eye's pass only, with [VR] VRDiagnostics.
+static uint64_t g_vrRenderFrame;
+static std::unordered_map<const void*, uint64_t> g_vrTextureCopies; // Texture -> the frame that last copied into it.
+static std::unordered_set<const void*> g_vrFrameEarlyReads; // Read this frame before a copy into them.
+
 static std::chrono::steady_clock::time_point g_vrLastStatisticsLog = std::chrono::steady_clock::now();
 static std::chrono::steady_clock::time_point g_vrLastFrameLog;
 static std::unordered_set<uint64_t> g_vrLoggedFrames;
@@ -751,6 +788,9 @@ void VRBeginRenderFrame(bool stereo, bool hudPanel)
     g_vrFramePasses.clear();
     g_vrNewPass = true;
 
+    g_vrRenderFrame++;
+    g_vrFrameEarlyReads.clear();
+
     g_vrLevelViewStartValid = g_vrLevelViewValid;
     memcpy(g_vrLevelViewStart, g_vrLevelView, sizeof(g_vrLevelView));
 }
@@ -797,13 +837,13 @@ static void LogVRFrame()
         if (pass.checkedView)
             checks += fmt::format(" V vs c76: {:.2g} by rows, {:.2g} by columns.", pass.viewDifferenceRows, pass.viewDifferenceColumns);
 
-        LOGFN("[VR]   #{} {}: camera {}, into {} {}x{} (depth {}). Draws {}, through a camera {} (perspective {}, patched {}), 2D {} (on the HUD panel {}, covering it {}); first camera shader {}.{}",
+        LOGFN("[VR]   #{} {}: camera {}, into {} {}x{} (depth {}). Draws {}, through a camera {} (perspective {}, patched {}), 2D {} (on the HUD panel {}, covering it {}); first camera shader {}; screen shaders {}.{}",
             i,
             pass.world ? fmt::format("world pass {} (mode {:X}, passes {:X})", GetVRCameraTypeName(pass.cameraIndex), pass.modeFlags, pass.passFlags) : std::string("outside"),
             pass.camera.empty() ? "-" : pass.camera,
             pass.target, pass.width, pass.height, pass.depth,
             pass.draws, pass.cameraDraws, pass.perspectiveDraws, pass.patchedDraws, pass.twoDDraws, pass.hudDraws, pass.coverDraws,
-            pass.firstShader.empty() ? "-" : pass.firstShader, checks);
+            pass.firstShader.empty() ? "-" : pass.firstShader, pass.screenShaders.empty() ? "-" : pass.screenShaders, checks);
     }
 }
 
@@ -842,6 +882,32 @@ static void LogVRStatistics()
 
         for (size_t i = 0; i < sampling.size() && i < 24; i++)
             LOGFN("[VR] Last 5 s, draws through a camera reading render targets: {} x{}.", sampling[i].first, sampling[i].second);
+    }
+
+    if (!s.history.empty())
+    {
+        std::vector<std::pair<std::string, VRStatistics::HistoryRead>> history(s.history.begin(), s.history.end());
+        std::sort(history.begin(), history.end(), [](const auto& a, const auto& b) { return a.second.frames > b.second.frames; });
+
+        for (size_t i = 0; i < history.size() && i < 16; i++)
+        {
+            const auto& [name, h] = history[i];
+            LOGFN("[VR] Last 5 s, texture read before the frame copies into it: {} in {} frames ({} draws), copied into later in {} of them; {}-{} frames since its last copy; read as{}.",
+                name, h.frames, h.draws, h.rewritten, h.minAge, h.maxAge, h.readers);
+        }
+    }
+    else if (s.frames != 0)
+    {
+        LOGN("[VR] Last 5 s: no texture read before the frame copies into it.");
+    }
+
+    if (!s.screen.empty())
+    {
+        std::vector<std::pair<std::string, uint32_t>> screen(s.screen.begin(), s.screen.end());
+        std::sort(screen.begin(), screen.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+
+        for (size_t i = 0; i < screen.size() && i < 32; i++)
+            LOGFN("[VR] Last 5 s, draws neither through a camera nor 2D: {} x{}.", screen[i].first, screen[i].second);
     }
 
     for (const auto& [key, count] : s.watched)
@@ -1689,6 +1755,19 @@ static const char* GetVRShaderName(const GuestShader* shader)
     return shader != nullptr && shader->shaderCacheEntry != nullptr ? shader->shaderCacheEntry->filename : "?";
 }
 
+// The file name and the hash's first 8 digits (as in vr_shader_constants.txt):
+// a shader found in several files has the name of one of them.
+static std::string GetVRShaderLabel(const GuestShader* shader)
+{
+    if (shader == nullptr || shader->shaderCacheEntry == nullptr)
+        return "?";
+
+    std::string_view file(shader->shaderCacheEntry->filename);
+    size_t slash = file.find_last_of('/');
+
+    return fmt::format("{}#{:08X}", slash == std::string_view::npos ? file : file.substr(slash + 1), uint32_t(shader->shaderCacheEntry->hash >> 32));
+}
+
 // The bounds of a DrawPrimitiveUP's positions (the first two floats of each
 // vertex: the CSD's are in the back buffer's pixels).
 static bool GetVRVertexBounds(const VRDrawState& state, float& minX, float& minY, float& maxX, float& maxY)
@@ -1814,6 +1893,28 @@ VRDrawRoute VROnImGui()
     return VRDrawRoute::Hud;
 }
 
+void VROnTextureCopy(const GuestBaseTexture* texture)
+{
+    if (!g_vrAnalysing || g_vrReplaying || !Config::VRDiagnostics || texture == nullptr)
+        return;
+
+    if (g_vrFrameEarlyReads.erase(texture) != 0)
+    {
+        auto history = g_vrStatistics.history.find(GetVRResourceName(texture));
+
+        if (history != g_vrStatistics.history.end())
+            history->second.rewritten++;
+    }
+
+    g_vrTextureCopies[texture] = g_vrRenderFrame;
+}
+
+void VRForgetResource(const void* resource)
+{
+    g_vrTextureCopies.erase(resource);
+    g_vrFrameEarlyReads.erase(resource);
+}
+
 VRDrawDecision VROnDraw(const VRDrawState& state)
 {
     VRStatistics& s = g_vrStatistics;
@@ -1935,6 +2036,9 @@ VRDrawDecision VROnDraw(const VRDrawState& state)
         const char* cameraType = inPass ? GetVRCameraTypeName(g_vrPassCameraIndex) :
             (g_vrCameraType != UINT32_MAX ? GetVRCameraTypeName(g_vrCameraType) : "-");
 
+        // The textures the pixel shader samples (all those bound if it was not parsed).
+        uint16_t samplers = state.pixelShader != nullptr && state.pixelShader->vr.parsed ? state.pixelShader->vr.samplers : 0xFFFF;
+
         if (usesCamera && state.textures != nullptr && s.sampling.size() < 256)
         {
             std::string read;
@@ -1943,12 +2047,56 @@ VRDrawDecision VROnDraw(const VRDrawState& state)
             {
                 const GuestTexture* texture = state.textures[i];
 
-                if (texture != nullptr && texture->vrName[0] != '\0')
+                if (texture != nullptr && texture->vrName[0] != '\0' && (samplers & (1u << i)) != 0)
                     read += fmt::format(" s{}={}", i, texture->vrName);
             }
 
             if (!read.empty())
                 s.sampling[fmt::format("{} / {} | {}{} | into {}:{}", vertexShaderName, pixelShaderName, cameraType, inPass ? "" : " (held)", target, read)]++;
+        }
+
+        // Textures an earlier frame copied into, read before this frame does.
+        for (int i = 0; state.textures != nullptr && i < 16; i++)
+        {
+            const GuestTexture* texture = state.textures[i];
+
+            if (texture == nullptr || (samplers & (1u << i)) == 0)
+                continue;
+
+            auto copy = g_vrTextureCopies.find(texture);
+
+            if (copy == g_vrTextureCopies.end() || copy->second == g_vrRenderFrame)
+                continue;
+
+            if (s.history.size() >= 256 && s.history.find(GetVRResourceName(texture)) == s.history.end())
+                continue;
+
+            VRStatistics::HistoryRead& h = s.history[GetVRResourceName(texture)];
+            uint64_t age = g_vrRenderFrame - copy->second;
+
+            h.draws++;
+            h.frames += g_vrFrameEarlyReads.insert(texture).second;
+            h.minAge = std::min(h.minAge, age);
+            h.maxAge = std::max(h.maxAge, age);
+
+            if (h.readerCount < 4)
+            {
+                std::string reader = fmt::format(" s{} of {} / {} | {}{} | into {};", i, GetVRShaderLabel(state.vertexShader), GetVRShaderLabel(state.pixelShader),
+                    cameraType, inPass ? "" : " (held)", target);
+
+                if (h.readers.find(reader) == std::string::npos)
+                {
+                    h.readers += reader;
+                    h.readerCount++;
+                }
+            }
+        }
+
+        // The post-processing filters.
+        if (!usesCamera && !twoD && s.screen.size() < 256)
+        {
+            s.screen[fmt::format("{} / {} | {}{} | into {}", GetVRShaderLabel(state.vertexShader), GetVRShaderLabel(state.pixelShader),
+                cameraType, inPass ? "" : " (held)", target)]++;
         }
 
         if (strstr(vertexShaderName, "lensflare") != nullptr || strstr(vertexShaderName, "balloonicon") != nullptr)
@@ -2039,6 +2187,17 @@ VRDrawDecision VROnDraw(const VRDrawState& state)
 
     if (usesCamera && pass.firstShader.empty())
         pass.firstShader = state.vertexShader->shaderCacheEntry != nullptr ? state.vertexShader->shaderCacheEntry->filename : "?";
+
+    if (!usesCamera && !twoD && pass.screenShaderCount < 3)
+    {
+        std::string pixelShaderLabel = GetVRShaderLabel(state.pixelShader);
+
+        if (pass.screenShaders.find(pixelShaderLabel) == std::string::npos)
+        {
+            pass.screenShaders += fmt::format("{}{}", pass.screenShaders.empty() ? "" : ", ", pixelShaderLabel);
+            pass.screenShaderCount++;
+        }
+    }
 
     if (inPass && g_vrCameraValid)
     {

@@ -1929,6 +1929,7 @@ static uint32_t CreateDevice(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
 
 static void ProcRenderCommand(const RenderCommands::DestructResource& args)
 {
+    VRForgetResource(args.resource);
     g_tempResources[g_renderFrame].push_back(args.resource);
 }
 
@@ -3857,6 +3858,8 @@ static void SetSurface(uint32_t index, GuestSurface* surface)
 
 static void ProcRenderCommand(const RenderCommands::StretchRect& args)
 {
+    VROnTextureCopy(args.texture);
+
     const bool isDepthStencil = (args.flags & 0x4) != 0;
     const auto surface = isDepthStencil ? g_depthStencil : g_renderTarget;
 

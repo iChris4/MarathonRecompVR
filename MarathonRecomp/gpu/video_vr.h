@@ -139,6 +139,13 @@ VRDrawDecision VROnDraw(const VRDrawState& state);
 // Render thread: ImGui is drawn (Draw, Hud or Skip).
 VRDrawRoute VROnImGui();
 
+// Render thread, for [VR] VRDiagnostics: the game copies a surface into a
+// texture (StretchRect), and a resource is destroyed. The log lists the
+// textures a frame reads before it copies into them, which hold an earlier
+// frame's picture (and in the right eye's replay, the left eye's).
+void VROnTextureCopy(const GuestBaseTexture* texture);
+void VRForgetResource(const void* resource);
+
 // Applies the current draw's patch to a copy of the vertex constants (guest byte order).
 void VRPatchVertexConstants(uint32_t* constants);
 
