@@ -1,4 +1,5 @@
 #include "MainMenuTask_patches.h"
+#include <gpu/video_vr.h>
 #include <hid/message/messages.h>
 #include <hid/hid.h>
 #include <patches/aspect_ratio_patches.h>
@@ -173,6 +174,9 @@ PPC_FUNC(sub_824FFCF8)
 
     for (auto& event : MainMenuTaskPatches::s_events)
         event->Update(pMainMenuTask, ctx.f1.f64);
+
+    // VR: the main menu goes on the floating screen, with its characters.
+    VRNoteMainMenu();
 
     __imp__sub_824FFCF8(ctx, base);
 }

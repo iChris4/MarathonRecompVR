@@ -5532,7 +5532,7 @@ static void ProcRenderCommand(const RenderCommands::VRSetCamera& args)
 
 static void ProcRenderCommand(const RenderCommands::VRBeginPass& args)
 {
-    VRProcBeginPass(args.cameraIndex, args.modeFlags, args.passFlags, args.cutscene, args.movie);
+    VRProcBeginPass(args.cameraIndex, args.modeFlags, args.passFlags, args.cutscene, args.movie, args.mainMenu);
 }
 
 static void ProcRenderCommand(const RenderCommands::VREndPass& args)

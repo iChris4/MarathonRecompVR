@@ -497,14 +497,16 @@ PPC_FUNC(sub_82590740)
     __imp__sub_82590740(ctx, base);
 }
 
-// Cutscenes and movies: the game frames (DocMarathonState::Update, not counted
-// while paused) in which the game last updated a cutscene or drew a movie. One
-// plays while it did in the last VR_SCENE_HOLD_FRAMES frames, so the frame the
-// world is drawn in sees it whichever guest thread draws.
+// Cutscenes, movies and the main menu: the game frames (DocMarathonState::Update,
+// not counted while paused) in which the game last updated a cutscene, drew a
+// movie or updated the main menu. One plays while it did in the last
+// VR_SCENE_HOLD_FRAMES frames, so the frame the world is drawn in sees it
+// whichever guest thread draws.
 static constexpr uint64_t VR_SCENE_HOLD_FRAMES = 2;
 static std::atomic<uint64_t> g_vrGameFrame{ VR_SCENE_HOLD_FRAMES + 1 };
 static std::atomic<uint64_t> g_vrCutsceneGameFrame;
 static std::atomic<uint64_t> g_vrMovieGameFrame;
+static std::atomic<uint64_t> g_vrMainMenuGameFrame;
 
 void VRBeginGameFrame(bool paused)
 {
@@ -522,6 +524,15 @@ void VRNoteMovie()
     g_vrMovieGameFrame = g_vrGameFrame.load();
 }
 
+// The menus that show characters (episode and trial select, multiplayer) draw
+// them through a main camera, in front of a 2D background drawn in the same
+// world passes, and the menu into the back buffer: per eye, the background
+// filled the view and the menu went on the HUD panel.
+void VRNoteMainMenu()
+{
+    g_vrMainMenuGameFrame = g_vrGameFrame.load();
+}
+
 static bool IsVRScenePlaying(const std::atomic<uint64_t>& sceneGameFrame)
 {
     return g_vrGameFrame.load() - sceneGameFrame.load() <= VR_SCENE_HOLD_FRAMES;
@@ -531,7 +542,7 @@ static bool IsVRScenePlaying(const std::atomic<uint64_t>& sceneGameFrame)
 // render scripts' RenderWorld makes it: the camera type at +0x38 indexes the
 // screen's cameras, whose draw (CameraImp slot +0x34) it calls with the kinds
 // of geometry flagged at +0x3C/+0x3D and the passes at +0x40. It also says
-// whether a cutscene ([VR] VRCutsceneScreen) or a movie plays.
+// whether a cutscene ([VR] VRCutsceneScreen), a movie or the main menu plays.
 PPC_FUNC_IMPL(__imp__sub_82668928);
 PPC_FUNC(sub_82668928)
 {
@@ -541,8 +552,9 @@ PPC_FUNC(sub_82668928)
     uint32_t passFlags = *reinterpret_cast<const be<uint32_t>*>(pJob + 0x40);
     bool cutscene = Config::VRCutsceneScreen && IsVRScenePlaying(g_vrCutsceneGameFrame);
     bool movie = IsVRScenePlaying(g_vrMovieGameFrame);
+    bool mainMenu = IsVRScenePlaying(g_vrMainMenuGameFrame);
 
-    g_renderQueue.enqueue(RenderCommands::VRBeginPass{ cameraIndex, modeFlags, passFlags, cutscene, movie });
+    g_renderQueue.enqueue(RenderCommands::VRBeginPass{ cameraIndex, modeFlags, passFlags, cutscene, movie, mainMenu });
     __imp__sub_82668928(ctx, base);
     g_renderQueue.enqueue(RenderCommands::VREndPass{});
 }
@@ -660,10 +672,11 @@ static uint32_t g_vrFrameMainCamera;
 static bool g_vrSplitScreenFrame;
 static uint32_t g_vrSplitScreenHold;
 
-// Cutscenes and movies: the frame's first world pass (before anything the
-// patch applies to) says whether one plays, and the frame is then drawn flat,
-// for the floating screen. g_vrSceneShown: what the last frame that drew the
-// world showed (0 the world per eye, 1 a cutscene, 2 a movie), for the log.
+// Cutscenes, movies and the main menu: the frame's first world pass (before
+// anything the patch applies to) says whether one plays, and the frame is then
+// drawn flat, for the floating screen. g_vrSceneShown: what the last frame that
+// drew the world showed (0 the world per eye, 1 a cutscene, 2 a movie, 3 the
+// main menu), for the log.
 static bool g_vrSceneLatched;
 static bool g_vrSceneFrame;
 static uint32_t g_vrSceneShown;
@@ -724,7 +737,7 @@ struct VRStatistics
     uint32_t immersiveFrames = 0;
     uint32_t flatFrames = 0;
     uint32_t splitScreenFrames = 0;
-    uint32_t sceneFrames = 0; // Frames with world passes during a cutscene or a movie.
+    uint32_t sceneFrames = 0; // Frames with world passes during a cutscene, a movie or the main menu.
     uint32_t projectionChecks = 0;
     float projectionDifferenceRows = 0.0f;
     float projectionDifferenceColumns = 0.0f;
@@ -1047,7 +1060,7 @@ static void LogVRStatistics()
 
     if (s.immersiveFrames != 0 || s.flatFrames != 0)
     {
-        LOGFN("[VR] Last 5 s, headset: {} frames drawn per eye, {} on the floating screen ({} with several main cameras: split screen; {} with world passes during a cutscene or movie).",
+        LOGFN("[VR] Last 5 s, headset: {} frames drawn per eye, {} on the floating screen ({} with several main cameras: split screen; {} with world passes during a cutscene, movie or the main menu).",
             s.immersiveFrames, s.flatFrames, s.splitScreenFrames, s.sceneFrames);
     }
 
@@ -1392,23 +1405,25 @@ void VRProcSetCamera(uint32_t slot)
     }
 }
 
-void VRProcBeginPass(uint32_t cameraIndex, uint32_t modeFlags, uint32_t passFlags, bool cutscene, bool movie)
+void VRProcBeginPass(uint32_t cameraIndex, uint32_t modeFlags, uint32_t passFlags, bool cutscene, bool movie, bool mainMenu)
 {
-    // The frame's first world pass: a cutscene or a movie keeps it flat.
+    // The frame's first world pass: a cutscene, a movie or the main menu keeps
+    // it flat.
     if (!g_vrSceneLatched && !g_vrReplaying)
     {
         g_vrSceneLatched = true;
-        g_vrSceneFrame = cutscene || movie;
+        g_vrSceneFrame = cutscene || movie || mainMenu;
 
-        uint32_t shown = cutscene ? 1 : (movie ? 2 : 0);
+        uint32_t shown = cutscene ? 1 : (movie ? 2 : (mainMenu ? 3 : 0));
 
         if (shown != g_vrSceneShown && (VR::IsActive() || Config::VRDebugEyeOffset != 0.0f))
         {
             static const char* messages[] =
             {
-                "[VR] The cutscene or movie is over.",
+                "[VR] The cutscene, movie or main menu is over.",
                 "[VR] A cutscene plays: drawn on the floating screen.",
-                "[VR] A movie plays: drawn on the floating screen."
+                "[VR] A movie plays: drawn on the floating screen.",
+                "[VR] The main menu shows: drawn on the floating screen."
             };
 
             LOGN(messages[shown]);

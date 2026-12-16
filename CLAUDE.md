@@ -229,7 +229,7 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   | `VRHudWidth` | Width of the HUD panel, in metres. Default 1.4; its height follows the game's 16:9 screen |
   | `VRLockRoll` | Level horizon: the eyes look out of the game camera without its roll. Default on |
   | `VRLockPitch` | The eyes look out of the game camera without its pitch (and roll); the player looks up and down with the head. Default off |
-  | `VRCutsceneScreen` | Cutscenes go on the floating screen, as the game frames them, instead of around the player. Default on; movies always do |
+  | `VRCutsceneScreen` | Cutscenes go on the floating screen, as the game frames them, instead of around the player. Default on; movies and the main menu always do |
   | `VRSinglePass` | Single-pass stereo, after a restart: both eyes are drawn at once, each into its layer of the targets, instead of the right eye by replay. Default off; uses more video memory |
 
 - Hidden keys, which `config.toml` only keeps if they are added by hand:
@@ -329,13 +329,14 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
   3. `ReplayVRCommands` runs the recording, with `VRBeginReplay`/`VREndReplay` around it (eye 1; no statistics).
   4. The right eye goes to its image. The frame is submitted as a projection layer with the views it was drawn with.
 - **Views:** latched at the frame's first patchable draw (`LatchVRViews`), and kept for both eyes and for the submission.
-- **Flat frames** go to the floating screen: frames with no patched draw (menus, movies, loading), frames without views, split screen, cutscenes and movies.
-- **Cutscenes and movies:**
+- **Flat frames** go to the floating screen: frames with no patched draw (menus, movies, loading), frames without views, split screen, cutscenes, movies and the main menu.
+- **Cutscenes, movies and the main menu:**
   - `VRBeginGameFrame`, from `DocMarathonState::Update`, counts game frames, but not while paused.
-  - `EventEntityTask::Update` (`sub_8264AC48`, a cutscene) calls `VRNoteCutscene` and `MovieObjectWmv::Draw` (`sub_8264CC90`) calls `VRNoteMovie`, both in `aspect_ratio_patches.cpp`. Each records the game frame.
-  - The world job's hook says in `VRBeginPass` whether either happened in the last 2 game frames; a cutscene counts only with `VRCutsceneScreen`.
-  - The frame's first world pass latches that (`g_vrSceneFrame`). The frame then patches nothing, draws its HUD in the frame, and goes on the floating screen. The changes are logged (`[VR] A cutscene plays`, `A movie plays`, `The cutscene or movie is over`).
+  - `EventEntityTask::Update` (`sub_8264AC48`, a cutscene) calls `VRNoteCutscene` and `MovieObjectWmv::Draw` (`sub_8264CC90`) calls `VRNoteMovie`, both in `aspect_ratio_patches.cpp`. `MainMenuTask::Update` (`sub_824FFCF8`, `MainMenuTask_patches.cpp`) calls `VRNoteMainMenu`. Each records the game frame.
+  - The world job's hook says in `VRBeginPass` whether any happened in the last 2 game frames; a cutscene counts only with `VRCutsceneScreen`.
+  - The frame's first world pass latches that (`g_vrSceneFrame`). The frame then patches nothing, draws its HUD in the frame, and goes on the floating screen. The changes are logged (`[VR] A cutscene plays`, `A movie plays`, `The main menu shows`, `The cutscene, movie or main menu is over`).
   - The title screen's background is a movie (`sound\title_loop_GBn.wmv`, its music too). Its frames have world passes without draws through a camera, so they were flat already.
+  - The main menu's screens that show characters (episode and trial select, multiplayer) draw them through a `main` camera (`Unknown`), in front of a 2D background drawn in the same `main` world passes, and the menu into the back buffer. Per eye, the background filled the whole view, the menu went on the HUD panel, and the window showed no menu. Its other screens have no draw through a camera, so they were flat already.
 - **Split screen:** a frame that applies two different main camera objects in `main` world passes stops patching and is drawn flat. So are the next 60 frames after the last one that does. Both changes are logged.
 - **Culling:** `sub_82590938` (`CameraImp`'s culling frustum) is wrapped to set a flag. In VR, `CameraImp_SetFOV` then raises the culling field of view to `VRCullingFieldOfView`; the projection keeps the game's 45°.
 - **Radial blur** is off in VR (`DisableRadialBlur`). It is `BurnoutBlurFilter`, whose shaders upstream's `RadialBlur` option replaces when set to Enhanced.
