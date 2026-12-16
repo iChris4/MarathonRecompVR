@@ -1,5 +1,7 @@
 #include <os/logger.h>
 #include <os/process.h>
+#include <fcntl.h>
+#include <io.h>
 
 #define FOREGROUND_WHITE  (FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE)
 #define FOREGROUND_YELLOW (FOREGROUND_RED | FOREGROUND_GREEN)
@@ -9,6 +11,30 @@ static HANDLE g_hStandardOutput;
 void os::logger::Init()
 {
     g_hStandardOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+}
+
+// Shared for deleting too, so that the game a restart starts can move the log
+// aside (vr_log.previous.txt) while this one still writes its last lines.
+FILE* os::logger::OpenLogFile(const std::filesystem::path& path)
+{
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    if (handle == INVALID_HANDLE_VALUE)
+        return nullptr;
+
+    int descriptor = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_WRONLY | _O_TEXT);
+    if (descriptor == -1)
+    {
+        CloseHandle(handle);
+        return nullptr;
+    }
+
+    FILE* file = _fdopen(descriptor, "w");
+    if (file == nullptr)
+        _close(descriptor);
+
+    return file;
 }
 
 void os::logger::Log(const std::string_view str, ELogType type, const char* func)

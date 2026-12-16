@@ -236,7 +236,7 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
 
   | Key | Meaning |
   |---|---|
-  | `VRDiagnostics` | Logs the camera markers and passes every 5 s. Writes `vr_shader_constants.txt` (every shader's constant table) to the user folder, and the whole log to `vr_log.txt` there (`os::logger::OpenFile`, flushed per line), to read after a headset session. The session before is kept as `vr_log.previous.txt` |
+  | `VRDiagnostics` | Logs the camera markers and passes every 5 s. Writes `vr_shader_constants.txt` (every shader's constant table) to the user folder, and the whole log to `vr_log.txt` there (`os::logger::OpenFile`, flushed per line), to read after a headset session. The session before is kept as `vr_log.previous.txt`. On Windows the log is opened shared for deleting (`os::logger::OpenLogFile`), so that the game a restart starts can move it aside while the old one still writes |
   | `VRDebugEyeOffset` | Desktop stereo test, flat only: the world's main cameras swing sideways by this many game units, with a 4 s period, through the per-eye patch |
   | `VRDebugReplay` | Desktop replay test, flat only: each frame is drawn a second time over itself from its recording, as for the right eye. In frames with a world, the HUD is drawn apart as for the HUD panel and laid back over the picture (`CompositeVRHud`). The picture should look unchanged |
   | `VRDebugSinglePass` | Single-pass stereo's desktop test, flat only, after a restart: both eyes are drawn into their layers, and the window shows the right eye's. With `VRDebugEyeOffset`, only the right eye swings. The picture should look unchanged |

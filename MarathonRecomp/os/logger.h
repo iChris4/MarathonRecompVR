@@ -65,11 +65,16 @@ namespace os::logger
     // A file the log is also written to, if open (OpenFile).
     inline FILE* g_file;
 
+    // Creates the file the log is written to, per platform. On Windows, it can
+    // be moved aside while it is open, by a game started while this one still
+    // runs (App::Restart).
+    FILE* OpenLogFile(const std::filesystem::path& path);
+
     // Writes the log to the file at path too, from now on ([VR] VRDiagnostics).
     inline void OpenFile(const std::filesystem::path& path)
     {
         if (g_file == nullptr)
-            g_file = fopen(path.string().c_str(), "w");
+            g_file = OpenLogFile(path);
     }
 
     inline void LogToFile(const std::string_view str, const char* func)
