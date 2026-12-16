@@ -535,7 +535,7 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
   - the flat title screen is unchanged on D3D12 and on Vulkan, with and without `VRDebugSinglePass`, at 60 fps;
   - in the headset, with `VRDebugSinglePass` over replay, the stages look unchanged on D3D12 and on Vulkan, drawn per eye at 60 fps.
 
-**Phase 3** (the layered renderer and the option) was played in the headset on D3D12 and on Vulkan. The restart from the options menu is fixed and needs another headset test.
+**Phase 3** (the layered renderer and the option) is committed and confirmed in the headset, on D3D12 and on Vulkan, together with the restart from the options menu.
 
 - **Activation:** `CreateHostDevice` turns single-pass on with `VRSinglePass` in the headset, or `VRDebugSinglePass` flat, when the GPU can choose the layer and the build has stereo shaders. It logs `[VR] Single-pass stereo on: both eyes are drawn at once.`, or why it stays off (replay then draws the right eye).
 - **Layers:** `GuestBaseTexture::layerCount`, from `GetVRLayerCount`:
@@ -574,7 +574,8 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
   - no draw into a render target and depth of different layers;
   - for the left eye only: the shadow passes into `csm` and the HUD panel, about 200,000 draws per 5 s. Once per eye: the balloon icons, the enemies' gauges and the sun's glow, up to 1,300 per 5 s;
   - against the replay baseline: the render thread busy 2.1 ms a frame (2.4), the GPU 6.4 ms (7.8), Kingdom Valley 7.1 ms with peaks at 10.7 (about 10, peaks near 14). The stages differ from Phase 0's session, so Phase 4 compares both modes in the same places;
-  - the restart from the options menu, after turning `VRSinglePass` on, hung (Windows logged an application hang). It started the new game without `--vr`, while the old one still held its session. Fixed, see "Restart" under "Enable".
+  - the restart from the options menu, after turning `VRSinglePass` on, hung (Windows logged an application hang). It started the new game without `--vr`, while the old one still held its session. Fixed, see "Restart" under "Enable": the game now comes back in the headset, on D3D12 and on Vulkan.
+- **On D3D12** (SteamVR, PS VR2), Soleanna and Wave Ocean: 60 fps, no draw into layers that differ, the GPU about 4.5 ms a frame.
 
 ### Workflow
 Each phase ends with these steps:
