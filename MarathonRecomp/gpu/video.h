@@ -48,6 +48,7 @@ struct Video
     static bool Resize(uint32_t width, uint32_t height);
     static void StartPipelinePrecompilation();
     static void WaitForGPU();
+    static void ShutdownVR();
     static void ComputeViewportDimensions();
     static bool RestoreCachedRenderTarget(std::string_view name, const RenderTargetType type);
     static void BeginCpuFrame();

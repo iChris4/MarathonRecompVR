@@ -1956,6 +1956,21 @@ void Video::WaitForGPU()
     g_queue->waitForCommandFence(g_waitCommandFence.get());
 }
 
+// VR: lets go of the headset before the game restarts, so that the new game
+// finds it free. The session ends once the GPU is done with its images. The
+// restart comes from the options menu's fader, while ImGui is drawn: the frame
+// has not acquired the headset's images yet.
+void Video::ShutdownVR()
+{
+    if (!VR::IsInitialized())
+        return;
+
+    WaitForGPU();
+    VR::Shutdown();
+
+    LOGN("[VR] The headset is released for the restart.");
+}
+
 static constexpr GuestRenderState g_implementedRenderStates[] =
 {
     D3DRS_ZENABLE,

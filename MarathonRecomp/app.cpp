@@ -16,6 +16,7 @@
 #include <user/registry.h>
 #include <utils/host_thread.h>
 #include <utils/message_box.h>
+#include <xr/xr.h>
 #include <xxHashMap.h>
 
 static uint32_t g_mainThreadId = HostThread::GetCurrentID();
@@ -37,6 +38,16 @@ void App::Update(double in_deltaTime)
 void App::Restart(std::vector<std::string> restartArgs)
 {
     LOGN("Restarting game.");
+
+    // VR: the game comes back in the headset, as it was started, and lets go of
+    // the headset first, so that the new game finds it free. The new game reads
+    // the options as they were just changed.
+    if (VR::s_requested)
+        restartArgs.push_back("--vr");
+
+    Config::Save();
+    Video::ShutdownVR();
+
     os::process::StartProcess(os::process::GetExecutablePath(), restartArgs, os::process::GetWorkingDirectory());
     Exit();
 }

@@ -238,8 +238,14 @@ int main(int argc, char *argv[])
     VR::s_requested = enableVR || Config::VREnabled;
 
     // The VR logs are read after a headset session, when the console is gone.
+    // The session before is kept too, since a test often runs one graphics API
+    // after the other.
     if (Config::VRDiagnostics)
+    {
+        std::error_code ec;
+        std::filesystem::rename(GetUserPath() / "vr_log.txt", GetUserPath() / "vr_log.previous.txt", ec);
         os::logger::OpenFile(GetUserPath() / "vr_log.txt");
+    }
 
     if (forceInstallationCheck)
     {

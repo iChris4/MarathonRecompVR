@@ -236,12 +236,13 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
 
   | Key | Meaning |
   |---|---|
-  | `VRDiagnostics` | Logs the camera markers and passes every 5 s. Writes `vr_shader_constants.txt` (every shader's constant table) to the user folder, and the whole log to `vr_log.txt` there (`os::logger::OpenFile`, flushed per line), to read after a headset session |
+  | `VRDiagnostics` | Logs the camera markers and passes every 5 s. Writes `vr_shader_constants.txt` (every shader's constant table) to the user folder, and the whole log to `vr_log.txt` there (`os::logger::OpenFile`, flushed per line), to read after a headset session. The session before is kept as `vr_log.previous.txt` |
   | `VRDebugEyeOffset` | Desktop stereo test, flat only: the world's main cameras swing sideways by this many game units, with a 4 s period, through the per-eye patch |
   | `VRDebugReplay` | Desktop replay test, flat only: each frame is drawn a second time over itself from its recording, as for the right eye. In frames with a world, the HUD is drawn apart as for the HUD panel and laid back over the picture (`CompositeVRHud`). The picture should look unchanged |
   | `VRDebugSinglePass` | Single-pass stereo's desktop test, flat only, after a restart: both eyes are drawn into their layers, and the window shows the right eye's. With `VRDebugEyeOffset`, only the right eye swings. The picture should look unchanged |
 
 - Without a runtime or headset, the game falls back to flat and logs why.
+- **Restart:** an option that needs one (such as `VRSinglePass`) restarts the game from the options menu (`App::Restart`). In VR it passes `--vr` on, saves the config, and releases the headset before it starts the new game (`Video::ShutdownVR`: it waits for the GPU, then calls `VR::Shutdown`), so that the new game finds the headset free.
 
 ### Build
 - The CMake option `MARATHON_RECOMP_OPENXR` is Windows-only, on by default, and requires `MARATHON_RECOMP_D3D12`. It defines `MARATHON_RECOMP_OPENXR`. Sessions run on D3D12 or Vulkan.
@@ -534,7 +535,7 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
   - the flat title screen is unchanged on D3D12 and on Vulkan, with and without `VRDebugSinglePass`, at 60 fps;
   - in the headset, with `VRDebugSinglePass` over replay, the stages look unchanged on D3D12 and on Vulkan, drawn per eye at 60 fps.
 
-**Phase 3** (the layered renderer and the option) is built and checked flat. The headset test is next.
+**Phase 3** (the layered renderer and the option) was played in the headset on D3D12 and on Vulkan. The restart from the options menu is fixed and needs another headset test.
 
 - **Activation:** `CreateHostDevice` turns single-pass on with `VRSinglePass` in the headset, or `VRDebugSinglePass` flat, when the GPU can choose the layer and the build has stereo shaders. It logs `[VR] Single-pass stereo on: both eyes are drawn at once.`, or why it stays off (replay then draws the right eye).
 - **Layers:** `GuestBaseTexture::layerCount`, from `GetVRLayerCount`:
@@ -568,6 +569,12 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
   - with `VRDebugSinglePass`, the flat title screen looks unchanged on D3D12 and on Vulkan, in the right eye's layer, at 60 fps. All its 2,700 draws per 5 s are made for both eyes at once, none into layers that differ;
   - `VRDebugReplay` looks unchanged, alone and with `VRDebugSinglePass` (the HUD drawn apart and laid back over both layers);
   - the eye offset test needs a stage: the title screen's background is a movie.
+- **The headset session** on Vulkan, logged on SteamVR with the PS VR2 at 4916×2766 per eye, through Soleanna, Wave Ocean, White Acropolis, Kingdom Valley and Aquatic Base:
+  - 60 fps everywhere, 300 frames per eye per 5 s;
+  - no draw into a render target and depth of different layers;
+  - for the left eye only: the shadow passes into `csm` and the HUD panel, about 200,000 draws per 5 s. Once per eye: the balloon icons, the enemies' gauges and the sun's glow, up to 1,300 per 5 s;
+  - against the replay baseline: the render thread busy 2.1 ms a frame (2.4), the GPU 6.4 ms (7.8), Kingdom Valley 7.1 ms with peaks at 10.7 (about 10, peaks near 14). The stages differ from Phase 0's session, so Phase 4 compares both modes in the same places;
+  - the restart from the options menu, after turning `VRSinglePass` on, hung (Windows logged an application hang). It started the new game without `--vr`, while the old one still held its session. Fixed, see "Restart" under "Enable".
 
 ### Workflow
 Each phase ends with these steps:
