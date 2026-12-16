@@ -240,6 +240,7 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   | `VRDebugEyeOffset` | Desktop stereo test, flat only: the world's main cameras swing sideways by this many game units, with a 4 s period, through the per-eye patch |
   | `VRDebugReplay` | Desktop replay test, flat only: each frame is drawn a second time over itself from its recording, as for the right eye. In frames with a world, the HUD is drawn apart as for the HUD panel and laid back over the picture (`CompositeVRHud`). The picture should look unchanged |
   | `VRDebugSinglePass` | Single-pass stereo's desktop test, flat only, after a restart: both eyes are drawn into their layers, and the window shows the right eye's. With `VRDebugEyeOffset`, only the right eye swings. The picture should look unchanged |
+  | `VRPartialConstantUploads` | On by default, after a restart: in VR and in the desktop tests of its renderer, the draws upload only the float constant registers their shaders declare (see "Phase 4"). `false` uploads all of them, as flat play does |
 
 - Without a runtime or headset, the game falls back to flat and logs why.
 - **Restart:** an option that needs one (such as `VRSinglePass`) restarts the game from the options menu (`App::Restart`). In VR it passes `--vr` on, saves the config, and releases the headset before it starts the new game (`Video::ShutdownVR`: it waits for the GPU, then calls `VR::Shutdown`), so that the new game finds the headset free.
@@ -310,7 +311,7 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
   - each new frame structure, at most one every 5 s: the passes in order, with camera type, target, draw counts, checks and their first 3 post-processing pixel shaders;
   - every 5 s: the named render targets the draws through a camera read (by shaders, camera type and target), a sample of the lens flare and balloon icon draws (vertices and matrices), and the first reflection camera against the last main camera;
   - every 5 s: the textures a frame reads before it copies into them (`VROnTextureCopy`, called by `StretchRect`), with their readers, the frames since their last copy and whether the frame copies into them later; and the draws neither through a camera nor 2D (the post-processing), by shaders, camera type and target.
-  - every 5 s: the frame timings, mean and max. The game thread's frame, its waits (for the headset, or flat the window; for the render thread's submission; for the GPU) and the rest. The render thread's span from the frame's start to its submission, its busy time, and of that the right eye's replay. The GPU's time on a frame's command list. `Video::Present` hands them over at its end (`VRNoteFrameTimings`).
+  - every 5 s: the frame timings, mean and max. The game thread's frame, its waits (for the headset, or flat the window; for the render thread's submission; for the GPU) and the rest. The render thread's span from the frame's start to its submission, its busy time, and of that the right eye's replay and the shader constant uploads (vertex and pixel, with their patches, and the kilobytes they write). The GPU's time on a frame's command list. `Video::Present` hands them over at its end (`VRNoteFrameTimings`).
   - every 5 s: single-pass stereo's layers, a dry run of `GetVRLayerCount`. Each surface the draws go into, with its name, size, format, samples and the layers it would get, its draws, those drawn per eye (through a main or reflection camera) and its passes. Each `StretchRect` copy, surface → texture. Flagged: per-eye draws into one layer, a render target and depth of different layers, and copies into fewer layers.
   - Only the samplers a pixel shader declares count as read (`VRShaderInfo::samplers`).
   - The post-processing logs label a shader with its file and the first 8 hex digits of its hash, as in `vr_shader_constants.txt`. A shader found in several `.fxo` files carries one of their names: the plain copy `62573AB4` is listed under `BurnoutBlurFilter.fxo`.
@@ -576,6 +577,21 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
   - against the replay baseline: the render thread busy 2.1 ms a frame (2.4), the GPU 6.4 ms (7.8), Kingdom Valley 7.1 ms with peaks at 10.7 (about 10, peaks near 14). The stages differ from Phase 0's session, so Phase 4 compares both modes in the same places;
   - the restart from the options menu, after turning `VRSinglePass` on, hung (Windows logged an application hang). It started the new game without `--vr`, while the old one still held its session. Fixed, see "Restart" under "Enable": the game now comes back in the headset, on D3D12 and on Vulkan.
 - **On D3D12** (SteamVR, PS VR2), Soleanna and Wave Ocean: 60 fps, no draw into layers that differ, the GPU about 4.5 ms a frame.
+
+**Phase 4** (measurements and optimisations) is built and checked flat. The headset comparison is next.
+
+- **Partial constant uploads** (`VRPartialConstantUploads`, hidden, on by default), as in Unleashed's `2333a44`:
+  - `VRParseShaderConstants` records the float registers each game shader's constant table declares (`VRShaderInfo::constantMask`). XenosRecomp reads constants only by their names and writes the literal ones into the code, so these are the only registers read. A table that ends early, a shader without one, and the host's shaders keep every register.
+  - In VR and in the desktop tests of its renderer (`VRDebugSinglePass`, `VRDebugReplay`), a draw copies, patches and uploads only those registers (`CopyShaderConstants`). The others are left as they are in upload memory. A shader that reads registers the last upload lacks gets a new upload (`g_vrUploadedVertexConstants`, `g_vrUploadedPixelConstants`).
+  - The camera patch reads the game's constants and writes the copy (`VRPatchVertexConstants(original, constants, eye)`), since a shader may declare only the first registers of a matrix.
+  - XenosRecomp bounds a relative read of an array by the end of the register file, not by the array's declared size. A shader that read past its array would read registers that were not uploaded. None is known; Unleashed found none either.
+  - Flat play is unchanged: it uploads every register, as before.
+- **Timings:** the 5 s log's timings add the constant uploads' time and kilobytes per frame.
+- **Not done:** drawing frames known to be flat (cutscenes, movies) for the left eye only. Only those frames' GPU time would drop, nothing limits the frame rate, and the right eye's layers would go stale for the frames after them, unless every copy in those frames also filled both layers.
+- **Checks so far:**
+  - it builds with the option on and off;
+  - flat, with `VRDebugSinglePass` and with `VRDebugReplay`, the title screen's movie and the options menu draw correctly, at 60 fps;
+  - on the title screen the constant uploads drop from 15 KB a frame to under 1 KB.
 
 ### Workflow
 Each phase ends with these steps:

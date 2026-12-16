@@ -254,17 +254,30 @@ void VRParseShaderConstants(GuestShader* shader, const be<uint32_t>* function, u
         constexpr uint16_t RegisterSetSampler = 3;
         static constexpr char RegisterPrefixes[] = { 'b', 'i', 'c', 's' };
 
+        // The float registers declared; all of them if the table ends early.
+        uint64_t constantMask[4]{};
+        bool complete = true;
+
         for (uint32_t i = 0; i < constantCount; i++)
         {
             uint32_t entryOffset = constantInfoOffset + i * ConstantInfoSize;
             if (entryOffset + ConstantInfoSize > tableSize)
+            {
+                complete = false;
                 break;
+            }
 
             const uint8_t* entry = table + entryOffset;
             uint32_t nameOffset = *reinterpret_cast<const be<uint32_t>*>(entry);
             uint16_t registerSet = *reinterpret_cast<const be<uint16_t>*>(entry + 4);
             uint16_t registerIndex = *reinterpret_cast<const be<uint16_t>*>(entry + 6);
             uint16_t registerCount = *reinterpret_cast<const be<uint16_t>*>(entry + 8);
+
+            if (registerSet == RegisterSetFloat4)
+            {
+                for (uint32_t r = registerIndex; r < uint32_t(registerIndex) + std::max<uint32_t>(registerCount, 1) && r < 256; r++)
+                    constantMask[r / 64] |= 1ull << (r % 64);
+            }
 
             if (nameOffset >= tableSize)
                 continue;
@@ -310,6 +323,9 @@ void VRParseShaderConstants(GuestShader* shader, const be<uint32_t>* function, u
             else if (name == "g_RTDimensions")
                 info.rtDimensions = index;
         }
+
+        if (complete)
+            memcpy(info.constantMask, constantMask, sizeof(info.constantMask));
     }
     else if (dumping)
     {
@@ -894,6 +910,8 @@ void VRNoteFrameTimings(const VRFrameTimings& t)
     add(s.sum.renderSpan, s.max.renderSpan, t.renderSpan);
     add(s.sum.renderBusy, s.max.renderBusy, t.renderBusy);
     add(s.sum.replay, s.max.replay, t.replay);
+    add(s.sum.constantUploads, s.max.constantUploads, t.constantUploads);
+    add(s.sum.constantKB, s.max.constantKB, t.constantKB);
     add(s.sum.gpu, s.max.gpu, t.gpu);
     add(s.work, s.workMax, work);
 }
@@ -1019,9 +1037,11 @@ static void LogVRStatistics()
             double n = t.frames;
 
             LOGFN("[VR] Last 5 s, timings per frame in ms, mean (max): game thread {:.2f} ({:.2f}), waiting for the headset (flat: the window) {:.2f}, for the render thread {:.2f}, "
-                "for the GPU {:.2f}, otherwise busy {:.2f} ({:.2f}). Render thread {:.2f} ({:.2f}), busy {:.2f} ({:.2f}), of which the right eye's replay {:.2f} ({:.2f}). GPU {:.2f} ({:.2f}).",
+                "for the GPU {:.2f}, otherwise busy {:.2f} ({:.2f}). Render thread {:.2f} ({:.2f}), busy {:.2f} ({:.2f}), of which the right eye's replay {:.2f} ({:.2f}) "
+                "and shader constant uploads {:.2f} ({:.2f}; {:.0f} KB). GPU {:.2f} ({:.2f}).",
                 t.sum.gameFrame / n, t.max.gameFrame, t.sum.headsetWait / n, t.sum.renderThreadWait / n, t.sum.gpuWait / n, t.work / n, t.workMax,
-                t.sum.renderSpan / n, t.max.renderSpan, t.sum.renderBusy / n, t.max.renderBusy, t.sum.replay / n, t.max.replay, t.sum.gpu / n, t.max.gpu);
+                t.sum.renderSpan / n, t.max.renderSpan, t.sum.renderBusy / n, t.max.renderBusy, t.sum.replay / n, t.max.replay,
+                t.sum.constantUploads / n, t.max.constantUploads, t.sum.constantKB / n, t.sum.gpu / n, t.max.gpu);
         }
     }
 
@@ -2559,7 +2579,7 @@ VRDrawDecision VROnDraw(const VRDrawState& state)
     return decision;
 }
 
-void VRPatchVertexConstants(uint32_t* constants, uint32_t eye)
+void VRPatchVertexConstants(const uint32_t* original, uint32_t* constants, uint32_t eye)
 {
     const VRShaderInfo* info = g_vrPatchShader;
     const VRPatchSlot& p = g_vrPatches[eye & 1];
@@ -2568,7 +2588,9 @@ void VRPatchVertexConstants(uint32_t* constants, uint32_t eye)
         return;
 
     // R'_k = sum_i C[i][k] R_i, for the registers R_0..R_3 of each matrix
-    // projecting through the camera.
+    // projecting through the camera. The registers are read from the game's
+    // constants: a shader may declare only the first of a matrix's registers
+    // (those it reads), and the copy hold only those.
     for (int16_t reg : { info->matWVP, info->matP, info->matVP })
     {
         if (reg < 0)
@@ -2579,7 +2601,7 @@ void VRPatchVertexConstants(uint32_t* constants, uint32_t eye)
         for (int i = 0; i < 4; i++)
         {
             for (int j = 0; j < 4; j++)
-                source[i][j] = LoadConstant(&constants[(reg + i) * 4 + j]);
+                source[i][j] = LoadConstant(&original[(reg + i) * 4 + j]);
         }
 
         for (int k = 0; k < 4; k++)

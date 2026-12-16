@@ -151,6 +151,11 @@ CONFIG_DEFINE_HIDDEN("VR", float, VRDebugEyeOffset, 0.0f, false);
 CONFIG_DEFINE_HIDDEN("VR", bool, VRDebugReplay, false, false);
 CONFIG_DEFINE_HIDDEN("VR", bool, VRDebugSinglePass, false, true);
 
+// VR: the draws upload only the float constant registers their shaders'
+// constant tables declare, instead of all of them, as flat play does (only
+// written to config.toml by hand, applied at start-up).
+CONFIG_DEFINE_HIDDEN("VR", bool, VRPartialConstantUploads, true, true);
+
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysUnlockedDebugSettings, false, false);
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysExitVehicles, false, false);
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysHaveHighSpeed, false, false);

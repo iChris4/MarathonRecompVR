@@ -15,6 +15,7 @@
 
 #include <Marathon.h>
 #include <app.h>
+#include <bit>
 #include <cpu/guest_thread.h>
 #include <cstdint>
 #include <hid/peripheral/keyboard.h>
@@ -244,6 +245,8 @@ static std::chrono::steady_clock::time_point g_renderFrameStart;
 static std::chrono::steady_clock::time_point g_renderBatchStart;
 static double g_renderBusyMs;
 static double g_renderReplayMs;
+static double g_renderConstantUploadMs;
+static double g_renderConstantUploadKB;
 static VRFrameTimings g_renderFrameTimings;
 
 static double GetMillisecondsSince(std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point end)
@@ -351,6 +354,78 @@ static bool g_vrPatchedClipPlaneBound;
 // constants per eye, each patched for its eye (VR_STEREO_SHARED_VERTEX_CONSTANTS
 // unset), instead of one for both.
 static bool g_vrConstantBlockPerEye;
+
+// VR: the draws upload only the float constant registers their shaders
+// declare (VRShaderInfo::constantMask, [VR] VRPartialConstantUploads), in VR
+// and in the desktop tests of its renderer; and the registers the last uploads
+// hold, so that a shader reading others gets a new upload. Render thread only.
+static bool g_vrPartialConstantUploads;
+static uint64_t g_vrUploadedVertexConstants[4];
+static uint64_t g_vrUploadedPixelConstants[4];
+
+static constexpr uint64_t VR_ALL_CONSTANT_REGISTERS[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
+
+static const uint64_t* GetVRConstantMask(const GuestShader* shader)
+{
+    return (g_vrPartialConstantUploads && shader != nullptr) ? shader->vr.constantMask : VR_ALL_CONSTANT_REGISTERS;
+}
+
+static bool IsVRConstantSubset(const uint64_t* mask, const uint64_t* uploaded)
+{
+    return ((mask[0] & ~uploaded[0]) | (mask[1] & ~uploaded[1]) | (mask[2] & ~uploaded[2]) | (mask[3] & ~uploaded[3])) == 0;
+}
+
+// Copies the registers of the mask below registerCount, byte-swapped or not,
+// a run of consecutive registers at a time.
+template<bool TByteSwap>
+static void CopyShaderConstants(uint32_t* destination, const uint32_t* source, const uint64_t* mask, uint32_t registerCount)
+{
+    uint32_t first = 0;
+
+    while (first < registerCount)
+    {
+        uint64_t bits = mask[first / 64] >> (first % 64);
+
+        if (bits == 0)
+        {
+            first = (first / 64 + 1) * 64;
+            continue;
+        }
+
+        first += std::countr_zero(bits);
+        if (first >= registerCount)
+            break;
+
+        uint32_t end = std::min(registerCount, first + uint32_t(std::countr_one(mask[first / 64] >> (first % 64))));
+
+        if constexpr (TByteSwap)
+        {
+            for (uint32_t i = first * 4; i < end * 4; i++)
+                destination[i] = ByteSwap(source[i]);
+        }
+        else
+        {
+            memcpy(destination + first * 4, source + first * 4, (end - first) * 4 * sizeof(uint32_t));
+        }
+
+        first = end;
+    }
+}
+
+// The kilobytes of the registers of the mask below registerCount, for the
+// timings' log.
+static double GetShaderConstantKB(const uint64_t* mask, uint32_t registerCount)
+{
+    uint32_t count = 0;
+
+    for (uint32_t word = 0; word * 64 < registerCount; word++)
+    {
+        uint32_t bits = std::min(64u, registerCount - word * 64);
+        count += std::popcount(bits == 64 ? mask[word] : mask[word] & ((1ull << bits) - 1));
+    }
+
+    return count * 4 * sizeof(uint32_t) / 1024.0;
+}
 
 // VR: the HUD panel's texture (see VRDrawRoute in video_vr.h). In frames drawn
 // per eye, the game's 2D and ImGui are drawn into it once, premultiplied by
@@ -1636,6 +1711,11 @@ bool Video::CreateHostDevice(const char* sdlVideoDriver, bool graphicsApiRetry)
             LOGN("[VR] Single-pass stereo on, for [VR] VRDebugSinglePass: the window shows the right eye's layer.");
     }
 #endif
+
+    g_vrPartialConstantUploads = Config::VRPartialConstantUploads && (VR::IsActive() || g_vrSinglePass || Config::VRDebugReplay);
+
+    if (g_vrPartialConstantUploads && (VR::IsActive() || Config::VRDiagnostics))
+        LOGN("[VR] The draws upload only the constant registers their shaders declare.");
 
     LoadEmbeddedResources();
 
@@ -3884,6 +3964,8 @@ static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
         g_renderFrameTimings.renderSpan = g_renderFrameStart != std::chrono::steady_clock::time_point{} ? GetMillisecondsSince(g_renderFrameStart, now) : 0.0;
         g_renderFrameTimings.renderBusy = g_renderBusyMs + GetMillisecondsSince(g_renderBatchStart, now);
         g_renderFrameTimings.replay = g_renderReplayMs;
+        g_renderFrameTimings.constantUploads = g_renderConstantUploadMs;
+        g_renderFrameTimings.constantKB = g_renderConstantUploadKB;
         g_renderBusyMs = 0.0;
         g_renderBatchStart = now;
     }
@@ -3896,6 +3978,8 @@ static void ProcRenderCommand(const RenderCommands::BeginCommandList& cmd)
 {
     g_renderFrameStart = std::chrono::steady_clock::now();
     g_renderReplayMs = 0.0;
+    g_renderConstantUploadMs = 0.0;
+    g_renderConstantUploadKB = 0.0;
     g_renderFrame = g_frame;
     DestructTempResources();
     BeginCommandList();
@@ -5143,39 +5227,71 @@ static void FlushRenderStateForRenderThread()
     if (g_dirtyStates.depthBias && g_capabilities.dynamicDepthBias)
         commandList->setDepthBias(g_depthBias, 0.0f, g_slopeScaledDepthBias);
 
+    // VR: the registers the shaders declare (all of them without partial
+    // uploads). A shader reading registers the last upload lacks gets a new one.
+    const uint64_t* vertexConstantMask = GetVRConstantMask(g_pipelineState.vertexShader);
+    const uint64_t* pixelConstantMask = GetVRConstantMask(g_pipelineState.pixelShader);
+
+    if (!IsVRConstantSubset(vertexConstantMask, g_vrUploadedVertexConstants))
+        g_dirtyStates.vertexShaderConstants = true;
+
+    if (!IsVRConstantSubset(pixelConstantMask, g_vrUploadedPixelConstants))
+        g_dirtyStates.pixelShaderConstants = true;
+
+    bool timeConstantUploads = Config::VRDiagnostics && (g_dirtyStates.vertexShaderConstants || g_dirtyStates.pixelShaderConstants);
+    auto constantUploadStart = timeConstantUploads ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
     if (g_dirtyStates.vertexShaderConstants)
     {
-        const uint32_t* constants = g_vertexShaderConstants;
+        constexpr uint32_t RegisterCount = std::size(g_vertexShaderConstants) / 4;
 
         // VR: this draw's camera patch, on a copy (video_vr.cpp); in
         // single-pass stereo, a block per eye, each with its eye's patch.
-        static uint32_t patchedConstants[2][std::size(g_vertexShaderConstants)];
+        static uint32_t patchedConstants[std::size(g_vertexShaderConstants)];
         uint32_t blockCount = g_vrConstantBlockPerEye ? 2 : 1;
 
-        if (g_vrConstantBlockPerEye || g_vrDraw.eyes[0].patch)
-        {
-            for (uint32_t eye = 0; eye < blockCount; eye++)
-            {
-                memcpy(patchedConstants[eye], g_vertexShaderConstants, sizeof(g_vertexShaderConstants));
+        auto vertexShaderConstants = g_uploadAllocators[g_frame].allocate(sizeof(g_vertexShaderConstants) * blockCount, 0x100);
+        auto destination = reinterpret_cast<uint32_t*>(vertexShaderConstants.memory);
 
-                if (g_vrDraw.eyes[eye].patch)
-                    VRPatchVertexConstants(patchedConstants[eye], eye);
+        for (uint32_t eye = 0; eye < blockCount; eye++, destination += std::size(g_vertexShaderConstants))
+        {
+            const uint32_t* source = g_vertexShaderConstants;
+
+            if (g_vrDraw.eyes[eye].patch)
+            {
+                CopyShaderConstants<false>(patchedConstants, g_vertexShaderConstants, vertexConstantMask, RegisterCount);
+                VRPatchVertexConstants(g_vertexShaderConstants, patchedConstants, eye);
+                source = patchedConstants;
             }
 
-            constants = patchedConstants[0];
+            CopyShaderConstants<true>(destination, source, vertexConstantMask, RegisterCount);
         }
 
-        g_vrPatchedConstantsBound = constants != g_vertexShaderConstants;
+        g_vrPatchedConstantsBound = g_vrConstantBlockPerEye || g_vrDraw.eyes[0].patch;
+        memcpy(g_vrUploadedVertexConstants, vertexConstantMask, sizeof(g_vrUploadedVertexConstants));
 
-        auto vertexShaderConstants = g_uploadAllocators[g_frame].allocate<true>(constants, sizeof(g_vertexShaderConstants) * blockCount, 0x100);
+        if (timeConstantUploads)
+            g_renderConstantUploadKB += GetShaderConstantKB(vertexConstantMask, RegisterCount) * blockCount;
+
         SetRootDescriptor(vertexShaderConstants, 0);
     }
 
     if (g_dirtyStates.pixelShaderConstants)
     {
-        auto pixelShaderConstants = g_uploadAllocators[g_frame].allocate<true>(g_pixelShaderConstants, sizeof(g_pixelShaderConstants), 0x100);
+        constexpr uint32_t RegisterCount = std::size(g_pixelShaderConstants) / 4;
+
+        auto pixelShaderConstants = g_uploadAllocators[g_frame].allocate(sizeof(g_pixelShaderConstants), 0x100);
+        CopyShaderConstants<true>(reinterpret_cast<uint32_t*>(pixelShaderConstants.memory), g_pixelShaderConstants, pixelConstantMask, RegisterCount);
+        memcpy(g_vrUploadedPixelConstants, pixelConstantMask, sizeof(g_vrUploadedPixelConstants));
+
+        if (timeConstantUploads)
+            g_renderConstantUploadKB += GetShaderConstantKB(pixelConstantMask, RegisterCount);
+
         SetRootDescriptor(pixelShaderConstants, 1);
     }
+
+    if (timeConstantUploads)
+        g_renderConstantUploadMs += GetMillisecondsSince(constantUploadStart, std::chrono::steady_clock::now());
 
     if (g_dirtyStates.sharedConstants)
     {

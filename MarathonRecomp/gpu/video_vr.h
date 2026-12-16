@@ -206,10 +206,13 @@ struct VRFrameTimings
 
     // The render thread: from the frame's start to its submission, the time it
     // spent processing commands (not waiting for them), and of that the right
-    // eye's replay.
+    // eye's replay and the uploads of vertex and pixel shader constants (with
+    // their camera patches), with the kilobytes they wrote.
     double renderSpan = 0.0;
     double renderBusy = 0.0;
     double replay = 0.0;
+    double constantUploads = 0.0;
+    double constantKB = 0.0;
 
     // The GPU on a frame's command list (the last one measured).
     double gpu = 0.0;
@@ -218,8 +221,9 @@ struct VRFrameTimings
 void VRNoteFrameTimings(const VRFrameTimings& timings);
 
 // Applies the current draw's patch for its eye (VRDrawDecision::eyes) to a copy
-// of the vertex constants (guest byte order).
-void VRPatchVertexConstants(uint32_t* constants, uint32_t eye);
+// of the vertex constants (guest byte order): the registers it rewrites are
+// computed from the game's (original) and written into the copy (constants).
+void VRPatchVertexConstants(const uint32_t* original, uint32_t* constants, uint32_t eye);
 
 // Applies the current draw's patch for its eye to a copy of the clip plane (in
 // clip space, so that the patched positions are clipped where the game's were).
