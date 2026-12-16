@@ -240,7 +240,7 @@ The approach, the design notes and the phases are in the plan at `~/.claude/plan
   | `VRDebugEyeOffset` | Desktop stereo test, flat only: the world's main cameras swing sideways by this many game units, with a 4 s period, through the per-eye patch |
   | `VRDebugReplay` | Desktop replay test, flat only: each frame is drawn a second time over itself from its recording, as for the right eye. In frames with a world, the HUD is drawn apart as for the HUD panel and laid back over the picture (`CompositeVRHud`). The picture should look unchanged |
   | `VRDebugSinglePass` | Single-pass stereo's desktop test, flat only, after a restart: both eyes are drawn into their layers, and the window shows the right eye's. With `VRDebugEyeOffset`, only the right eye swings. The picture should look unchanged |
-  | `VRPartialConstantUploads` | On by default, after a restart: in VR and in the desktop tests of its renderer, the draws upload only the float constant registers their shaders declare (see "Phase 4"). `false` uploads all of them, as flat play does |
+  | `VRPartialConstantUploads` | Off by default, after a restart: in VR and in the desktop tests of its renderer, the draws upload only the float constant registers their shaders declare. It saved no measurable time (see "Phase 4") |
 
 - Without a runtime or headset, the game falls back to flat and logs why.
 - **Restart:** an option that needs one (such as `VRSinglePass`) restarts the game from the options menu (`App::Restart`). In VR it passes `--vr` on, saves the config, and releases the headset before it starts the new game (`Video::ShutdownVR`: it waits for the GPU, then calls `VR::Shutdown`), so that the new game finds the headset free.
@@ -447,12 +447,14 @@ Phase 1 keeps its output plumbing in `video.cpp`, because it is bound to that fi
 
 Phases 1 to 7 are done. The mask of the area the lenses hide and foveation get a plan of their own.
 
-### Single-pass stereo (in progress)
+### Single-pass stereo
 The plan is at `~/.claude/plans/humble-frolicking-chipmunk-of-1f05c1e0-62b9-4440-8ed2-196608216769.md`. In short:
 - every shader gets a stereo variant;
 - targets get one layer per eye;
 - one draw covers both eyes;
 - the `VRSinglePass` option is in the VR tab, off by default, and replay stays as the fallback.
+
+Its five phases are done. Single-pass draws the same picture as replay, at 60 fps on both APIs. It saves about 0.4 ms of the render thread per frame, but no GPU time, so it stays off by default (see Phase 4).
 
 Its phases:
 - **Phase 0:** timings and a layer dry run, in the `VRDiagnostics` log.
@@ -578,20 +580,32 @@ The only flag is a harmless one. The orthographic `radermap` pass draws the rada
   - the restart from the options menu, after turning `VRSinglePass` on, hung (Windows logged an application hang). It started the new game without `--vr`, while the old one still held its session. Fixed, see "Restart" under "Enable": the game now comes back in the headset, on D3D12 and on Vulkan.
 - **On D3D12** (SteamVR, PS VR2), Soleanna and Wave Ocean: 60 fps, no draw into layers that differ, the GPU about 4.5 ms a frame.
 
-**Phase 4** (measurements and optimisations) is built and checked flat. The headset comparison is next.
+**Phase 4** (measurements and optimisations) is measured in the headset. Single-pass stereo and partial constant uploads both stay off by default: neither is clearly faster.
 
-- **Partial constant uploads** (`VRPartialConstantUploads`, hidden, on by default), as in Unleashed's `2333a44`:
+- **The comparison**, on D3D12 (SteamVR, PS VR2, 4916×2766 per eye) in Radical Train A and B, the same stages for the three sessions, at 60 fps throughout. Means per frame:
+
+  | | Replay (partial uploads) | Single-pass (partial uploads) | Single-pass (full uploads) |
+  |---|---|---|---|
+  | Render thread busy | 2.56 ms, of which replay 0.59 | 2.17 ms | 2.07 ms |
+  | Constant uploads | 0.32 ms, 689 KB | 0.27 ms, 539 KB | 0.30 ms, 6,397 KB |
+  | Game thread waiting for the render thread | 1.42 ms | 1.00 ms | 0.94 ms |
+  | GPU | 4.69 ms | 4.73 ms | 4.72 ms |
+
+  - Single-pass saves about 0.4 ms of the render thread and of the game thread's wait for it. The GPU time is the same. The Vulkan sessions of Phases 0 and 3 (7.8 ms against 6.4) were in different stages.
+  - Partial uploads write 12 times fewer bytes but save about 0.03 ms: what an upload costs is the draw's overhead and the patch, not the bytes.
+- **Partial constant uploads** (`VRPartialConstantUploads`, hidden, off by default), as in Unleashed's `2333a44`:
   - `VRParseShaderConstants` records the float registers each game shader's constant table declares (`VRShaderInfo::constantMask`). XenosRecomp reads constants only by their names and writes the literal ones into the code, so these are the only registers read. A table that ends early, a shader without one, and the host's shaders keep every register.
   - In VR and in the desktop tests of its renderer (`VRDebugSinglePass`, `VRDebugReplay`), a draw copies, patches and uploads only those registers (`CopyShaderConstants`). The others are left as they are in upload memory. A shader that reads registers the last upload lacks gets a new upload (`g_vrUploadedVertexConstants`, `g_vrUploadedPixelConstants`).
   - The camera patch reads the game's constants and writes the copy (`VRPatchVertexConstants(original, constants, eye)`), since a shader may declare only the first registers of a matrix.
   - XenosRecomp bounds a relative read of an array by the end of the register file, not by the array's declared size. A shader that read past its array would read registers that were not uploaded. None is known; Unleashed found none either.
   - Flat play is unchanged: it uploads every register, as before.
+  - Played with it in Radical Train, in replay and in single-pass, on D3D12; no problem was reported.
 - **Timings:** the 5 s log's timings add the constant uploads' time and kilobytes per frame.
 - **Not done:** drawing frames known to be flat (cutscenes, movies) for the left eye only. Only those frames' GPU time would drop, nothing limits the frame rate, and the right eye's layers would go stale for the frames after them, unless every copy in those frames also filled both layers.
-- **Checks so far:**
+- **Checks:**
   - it builds with the option on and off;
   - flat, with `VRDebugSinglePass` and with `VRDebugReplay`, the title screen's movie and the options menu draw correctly, at 60 fps;
-  - on the title screen the constant uploads drop from 15 KB a frame to under 1 KB.
+  - on the title screen the constant uploads drop from 15 KB a frame to under 1 KB with partial uploads.
 
 ### Workflow
 Each phase ends with these steps:

@@ -453,7 +453,7 @@ struct VRShaderInfo
     // The float constant registers the constant table declares (bit i: c<i>),
     // the only ones the shader reads: XenosRecomp reads constants by their
     // names and writes the literal ones into the code. All of them without a
-    // table. VR uploads only these ([VR] VRPartialConstantUploads).
+    // table. With [VR] VRPartialConstantUploads, VR uploads only these.
     uint64_t constantMask[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
 
     // The shader projects through the camera (and could be given an eye's).

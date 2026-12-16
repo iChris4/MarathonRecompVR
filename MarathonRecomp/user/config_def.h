@@ -152,9 +152,10 @@ CONFIG_DEFINE_HIDDEN("VR", bool, VRDebugReplay, false, false);
 CONFIG_DEFINE_HIDDEN("VR", bool, VRDebugSinglePass, false, true);
 
 // VR: the draws upload only the float constant registers their shaders'
-// constant tables declare, instead of all of them, as flat play does (only
-// written to config.toml by hand, applied at start-up).
-CONFIG_DEFINE_HIDDEN("VR", bool, VRPartialConstantUploads, true, true);
+// constant tables declare, instead of all of them (only written to
+// config.toml by hand, applied at start-up). Off: it saved no measurable
+// time (see CLAUDE.md, single-pass stereo's Phase 4).
+CONFIG_DEFINE_HIDDEN("VR", bool, VRPartialConstantUploads, false, true);
 
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysUnlockedDebugSettings, false, false);
 CONFIG_DEFINE_LOCALISED("Codes", bool, AlwaysExitVehicles, false, false);

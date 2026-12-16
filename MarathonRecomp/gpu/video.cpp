@@ -355,10 +355,11 @@ static bool g_vrPatchedClipPlaneBound;
 // unset), instead of one for both.
 static bool g_vrConstantBlockPerEye;
 
-// VR: the draws upload only the float constant registers their shaders
-// declare (VRShaderInfo::constantMask, [VR] VRPartialConstantUploads), in VR
-// and in the desktop tests of its renderer; and the registers the last uploads
-// hold, so that a shader reading others gets a new upload. Render thread only.
+// VR, with [VR] VRPartialConstantUploads (off by default): the draws upload
+// only the float constant registers their shaders declare
+// (VRShaderInfo::constantMask), in VR and in the desktop tests of its
+// renderer; and the registers the last uploads hold, so that a shader reading
+// others gets a new upload. Render thread only.
 static bool g_vrPartialConstantUploads;
 static uint64_t g_vrUploadedVertexConstants[4];
 static uint64_t g_vrUploadedPixelConstants[4];
