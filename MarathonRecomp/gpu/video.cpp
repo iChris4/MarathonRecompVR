@@ -3638,9 +3638,28 @@ static void CompositeVRHud()
     g_dirtyStates.scissorRect = true;
 }
 
+// Rotates v by the inverse of the unit quaternion q (x, y, z, w).
+static void RotateByInverseQuaternion(const float q[4], const float v[3], float out[3])
+{
+    float x = -q[0];
+    float y = -q[1];
+    float z = -q[2];
+    float w = q[3];
+
+    // out = v + w * t + u x t, with t = 2 * (u x v) and u the vector part.
+    float tx = 2.0f * (y * v[2] - z * v[1]);
+    float ty = 2.0f * (z * v[0] - x * v[2]);
+    float tz = 2.0f * (x * v[1] - y * v[0]);
+    out[0] = v[0] + w * tx + (y * tz - z * ty);
+    out[1] = v[1] + w * ty + (z * tx - x * tz);
+    out[2] = v[2] + w * tz + (x * ty - y * tx);
+}
+
 // VR: scales the output texture into the window. Follows OutputVRImage, whose
-// pipeline layout and descriptors it uses.
-static void MirrorVROutput()
+// pipeline layout and descriptors it uses. eye: in immersive frames, the view
+// the output texture's picture was drawn with (the left eye's); the HUD panel,
+// when the frame drew one, is then laid over the picture where that eye sees it.
+static void MirrorVROutput(const VRViews::Eye* eye = nullptr)
 {
     if (!g_swapChainValid)
         return;
@@ -3653,8 +3672,15 @@ static void MirrorVROutput()
     struct
     {
         uint32_t textureDescriptorIndex;
-        uint32_t padding[3];
+        uint32_t hudDescriptorIndex;
+        float gamma;
+        uint32_t hudEnabled;
         float destinationRect[4];
+        float eyeTangents[4];
+        float hudCenter[4];
+        float hudRight[4];
+        float hudUp[4];
+        float hudSize[2];
     } mirrorConstants = {};
 
     // Fit the picture into the window, keeping its aspect ratio.
@@ -3666,6 +3692,39 @@ static void MirrorVROutput()
     mirrorConstants.destinationRect[1] = (float(windowHeight) - mirrorHeight) * 0.5f;
     mirrorConstants.destinationRect[2] = mirrorWidth;
     mirrorConstants.destinationRect[3] = mirrorHeight;
+
+    bool hud = eye != nullptr && g_vrHudUsed;
+    if (hud)
+    {
+        // The panel as VR::EndFrame places it: in the space of the recentred
+        // head (the views' space, in metres), VRHudDistance straight ahead at
+        // its height, VRHudWidth wide, in the shape of the game's screen. The
+        // shader works in the eye's space, looking down -z with +y up.
+        float distance = std::max(0.25f, Config::VRHudDistance.Value);
+        float width = std::max(0.1f, Config::VRHudWidth.Value);
+        float height = width / std::clamp(g_vrFrameResult.screenAspectRatio, 0.25f, 4.0f);
+        float center[3] = { -eye->position[0], -eye->position[1], -distance - eye->position[2] };
+        float right[3] = { 0.5f * width, 0.0f, 0.0f };
+        float up[3] = { 0.0f, 0.5f * height, 0.0f };
+        RotateByInverseQuaternion(eye->orientation, center, mirrorConstants.hudCenter);
+        RotateByInverseQuaternion(eye->orientation, right, mirrorConstants.hudRight);
+        RotateByInverseQuaternion(eye->orientation, up, mirrorConstants.hudUp);
+
+        // The picture spans the eye's view: its left and top edges' tangents,
+        // and their spans across it.
+        float tangentLeft = tanf(eye->angleLeft);
+        float tangentUp = tanf(eye->angleUp);
+        mirrorConstants.eyeTangents[0] = tangentLeft;
+        mirrorConstants.eyeTangents[1] = tangentUp;
+        mirrorConstants.eyeTangents[2] = tanf(eye->angleRight) - tangentLeft;
+        mirrorConstants.eyeTangents[3] = tanf(eye->angleDown) - tangentUp;
+
+        mirrorConstants.hudEnabled = 1;
+        mirrorConstants.hudDescriptorIndex = g_vrHudSurface->descriptorIndex;
+        mirrorConstants.gamma = ComputeGammaCorrection();
+        mirrorConstants.hudSize[0] = float(g_vrHudSurface->width);
+        mirrorConstants.hudSize[1] = float(g_vrHudSurface->height);
+    }
 
     auto& framebuffer = g_backBuffer->framebuffers[swapChainTexture];
     if (!framebuffer)
@@ -3679,10 +3738,11 @@ static void MirrorVROutput()
     RenderTextureBarrier mirrorBarriers[] =
     {
         RenderTextureBarrier(g_vrOutputTexture.get(), RenderTextureLayout::SHADER_READ),
-        RenderTextureBarrier(swapChainTexture, RenderTextureLayout::COLOR_WRITE)
+        RenderTextureBarrier(swapChainTexture, RenderTextureLayout::COLOR_WRITE),
+        RenderTextureBarrier(hud ? g_vrHudSurface->texture : nullptr, RenderTextureLayout::SHADER_READ)
     };
 
-    commandList->barriers(RenderBarrierStage::GRAPHICS, mirrorBarriers, std::size(mirrorBarriers));
+    commandList->barriers(RenderBarrierStage::GRAPHICS, mirrorBarriers, hud ? 3 : 2);
     commandList->setPipeline(g_vrMirrorPipeline.get());
     SetRootDescriptor(g_uploadAllocators[g_frame].allocate<false>(&mirrorConstants, sizeof(mirrorConstants), 0x100), 2);
     commandList->setFramebuffer(framebuffer.get());
@@ -3690,6 +3750,10 @@ static void MirrorVROutput()
     SetHostScissor(commandList.get(), RenderRect(0, 0, windowWidth, windowHeight));
     commandList->drawInstanced(3, 1, 0, 0);
     commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::PRESENT));
+
+    // The HUD texture was transitioned outside its layout tracking.
+    if (hud)
+        g_vrHudSurface->layout = RenderTextureLayout::UNKNOWN;
 }
 
 // VR stereo: the render thread's state as the frame began (BeginCommandList),
@@ -3810,11 +3874,13 @@ static void ExecuteVROutput()
     g_vrRecording = false;
 
     g_vrFrameResult.hud = false;
+    g_vrFrameResult.screenAspectRatio = float(Video::s_viewportWidth) / float(std::max(1u, Video::s_viewportHeight));
 
     if (immersive)
     {
+        // The window shows the left eye, with the HUD panel as it sees it.
         OutputVRImage(g_vrImages.eyes[0]);
-        MirrorVROutput();
+        MirrorVROutput(&views.eyes[0]);
 
         if (g_vrSinglePass)
         {
@@ -3850,8 +3916,6 @@ static void ExecuteVROutput()
         g_vrFrameResult.mode = g_vrImages.screen != nullptr ? VRFrameMode::Flat : VRFrameMode::None;
         g_vrFrameResult.views = {};
     }
-
-    g_vrFrameResult.screenAspectRatio = float(Video::s_viewportWidth) / float(std::max(1u, Video::s_viewportHeight));
 }
 
 static void ProcRenderCommand(const RenderCommands::ExecuteCommandList& cmd)
